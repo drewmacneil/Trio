@@ -3,6 +3,7 @@ import Foundation
 import G7SensorKit
 import HealthKit
 import LoopKitUI
+import Network
 import Swinject
 import UIKit
 
@@ -60,8 +61,10 @@ enum HealthIngestMappingUpgrade {
 }
 
 /// How far back Health Ingest reads. The upload payload is unchanged: this is not a
-/// mapping version. A phone that already finished the previous 90-day horizon reads
-/// the older gap once. The last covered days are not queried again.
+/// mapping version. Launch does not start the longer window. History's Backfill
+/// button does, and only for a year. A phone that already finished the previous
+/// 90-day horizon then reads the older gap once. The last covered days are not
+/// queried again.
 ///
 /// The server upserts on `(type, id)`. The queue also skips a row whose receipt hash
 /// matches. HealthKit ids are sample UUIDs. Trio ids are the same ids the live path uses.
@@ -72,6 +75,13 @@ enum HealthIngestHorizon {
 
     static func clamp(_ days: Int) -> Int {
         min(max(days, 1), Self.days)
+    }
+
+    /// True when the History Backfill button should read the year (the gap, or the
+    /// whole year when this phone has no HealthKit anchors yet). Shorter choices keep
+    /// the manual window.
+    static func requestsYear(_ days: Int) -> Bool {
+        days >= Self.days
     }
 
     static func date(daysAgo days: Int, now: Date) -> Date {
@@ -129,6 +139,51 @@ enum HealthIngestHorizon {
             return .remember(Record(days: days))
         }
         return .start(since: since, until: until, days: days, record: Record(days: days))
+    }
+}
+
+/// One launch undoes the build that started the 365-day read by itself.
+/// The flag is written once. A later launch leaves a Backfill the person started.
+enum HealthIngestHorizonMigration {
+    struct Input: Equatable {
+        var alreadyCancelled: Bool
+        var horizon: HealthIngestHorizon.Record?
+        var backfillActive: Bool
+        var backfillDays: Int
+        var hasHistoricalResume: Bool
+        var hasHistoricalUntil: Bool
+        var hasBackfillCursors: Bool
+    }
+
+    enum Action: Equatable {
+        case alreadyDone
+        /// A gap was stored and not started. Drop that intent. Leave the running pass.
+        case clearPending(HealthIngestHorizon.Record)
+        /// The automatic read is still open. Drop its cursors and window. Keep anchors.
+        case cancelStartedExtension
+        case markChecked
+    }
+
+    static func plan(_ input: Input) -> Action {
+        if input.alreadyCancelled { return .alreadyDone }
+        if let horizon = input.horizon, horizon.pendingSince != nil {
+            return .clearPending(HealthIngestHorizon.Record(days: horizon.days))
+        }
+        if startedExtension(input) { return .cancelStartedExtension }
+        return .markChecked
+    }
+
+    /// A finished year has no cursors, no open gap, and no active backfill.
+    /// A mapping rewind has a historical cursor and no 365-day backfill window, so it is not this.
+    private static func startedExtension(_ input: Input) -> Bool {
+        guard let horizon = input.horizon,
+              horizon.days >= HealthIngestHorizon.days,
+              horizon.pendingSince == nil
+        else { return false }
+        if input.hasBackfillCursors { return true }
+        if input.backfillActive && input.backfillDays >= HealthIngestHorizon.days { return true }
+        if input.hasHistoricalResume && input.hasHistoricalUntil { return true }
+        return false
     }
 }
 
@@ -297,6 +352,14 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     private var backfillSince: Date?
     private var backfillRunning = false
     private var consecutiveFailures = 0
+    /// True after this process has issued a HealthKit read during the open backfill.
+    /// The History phase stays on the server line until then, when uploads are failing.
+    private var healthKitReadOnLastPass = false
+    /// Set once `noteNetworkPath` wakes the loop because a path became satisfied.
+    private(set) var networkWakeCount = 0
+    private let horizonMigrationLock = NSLock()
+    private let pathQueue = DispatchQueue(label: "health-ingest.path", qos: .utility)
+    private var pathMonitor: NWPathMonitor?
 
     private var disk: HealthIngestDisk?
     private var queue: HealthIngestQueue?
@@ -347,7 +410,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             backfillPages: 4,
             incrementalPages: 2,
             flushBatches: 8,
-            backlogHighWater: 6000,
+            backlogHighWater: HealthIngestBacklog.foregroundHighWater,
             diabetesChunk: 2 * 24 * 3600,
             minDiabetesInterval: 0
         )
@@ -356,7 +419,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             backfillPages: 1,
             incrementalPages: 1,
             flushBatches: 2,
-            backlogHighWater: 1500,
+            backlogHighWater: HealthIngestBacklog.backgroundHighWater,
             diabetesChunk: 24 * 3600,
             minDiabetesInterval: 600
         )
@@ -499,6 +562,19 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     @MainActor func backfill(days: Int) {
         guard currentPreferences().enabled else { return }
         let bounded = HealthIngestHorizon.clamp(days)
+        if HealthIngestHorizon.requestsYear(bounded) {
+            if disk != nil, health != nil {
+                startRequestedHorizonBackfill()
+                poke()
+            } else {
+                Task.detached(priority: .utility) { [weak self] in
+                    guard let self, (try? self.prepare()) != nil else { return }
+                    self.startRequestedHorizonBackfill()
+                    self.poke()
+                }
+            }
+            return
+        }
         let since = Date().addingTimeInterval(-Double(bounded) * 24 * 3600)
         stateLock.lock()
         backfillSince = min(backfillSince ?? since, since)
@@ -506,12 +582,17 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         backfillDayCount = bounded
         backfillWindowStart = since
         backfillRowsSent = 0
+        healthKitReadOnLastPass = false
         stateLock.unlock()
         poke()
         publishSnapshot(depth: status.queueDepth, priorityDepth: status.priorityDepth, backfillDepth: status.backfillDepth)
-        Task.detached(priority: .utility) { [weak self] in
-            guard let self, (try? self.prepare()) != nil else { return }
-            self.saveActiveBackfill()
+        if disk != nil {
+            saveActiveBackfill()
+        } else {
+            Task.detached(priority: .utility) { [weak self] in
+                guard let self, (try? self.prepare()) != nil else { return }
+                self.saveActiveBackfill()
+            }
         }
     }
 
@@ -645,61 +726,126 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         saveActiveBackfill()
     }
 
-    /// Extends a finished shorter horizon once. A pass that is already running is left
-    /// alone; its gap is stored and started when that pass is idle. Does not change
-    /// payloads, anchors, or the mapping version.
-    func applyHorizonExtensionIfNeeded() {
-        guard let disk, let health else { return }
+    /// History tapped Backfill for a year. Uses `HealthIngestHorizon.plan` so a phone
+    /// that already covered 90 days reads the older gap, not the whole window.
+    /// Does not change payloads, anchors, or the mapping version.
+    func startRequestedHorizonBackfill() {
+        horizonMigrationLock.lock()
+        defer { horizonMigrationLock.unlock() }
+        cancelAutomaticHorizonUnlocked()
+        guard let disk else { return }
+        let hasAnchors = !disk.loadAnchors().isEmpty
+        var stored = disk.loadHorizon()
+        if stored?.pendingSince != nil {
+            stored = HealthIngestHorizon.Record(days: stored?.days ?? HealthIngestHorizon.legacyDays)
+        }
+        if let current = stored, current.days >= HealthIngestHorizon.days, current.pendingSince == nil, hasAnchors {
+            // The year is already recorded. Another tap still reads the gap, not the last 90 days.
+            stored = HealthIngestHorizon.Record(days: HealthIngestHorizon.legacyDays)
+        }
         let action = HealthIngestHorizon.plan(
             HealthIngestHorizon.Input(
                 now: Date(),
-                stored: disk.loadHorizon(),
-                backfillBusy: horizonIsBusy(health: health),
-                hasAnchors: !disk.loadAnchors().isEmpty
+                stored: stored,
+                backfillBusy: false,
+                hasAnchors: hasAnchors
+            )
+        )
+        guard case .start(let since, let until, let days, let record) = action else { return }
+        startHorizonRead(since: since, until: until, days: days)
+        disk.saveHorizon(record)
+    }
+
+    /// Drops a year read that a previous build started on launch. Runs once.
+    /// Anchors, uploaded ids, and the mapping version stay. A pass started after
+    /// this flag is set is not touched.
+    func cancelAutomaticHorizonIfNeeded() {
+        horizonMigrationLock.lock()
+        defer { horizonMigrationLock.unlock() }
+        cancelAutomaticHorizonUnlocked()
+    }
+
+    private func cancelAutomaticHorizonUnlocked() {
+        guard let disk else { return }
+        let horizon = disk.loadHorizon()
+        let progress = disk.loadBackfillProgress()
+        let action = HealthIngestHorizonMigration.plan(
+            HealthIngestHorizonMigration.Input(
+                alreadyCancelled: disk.loadAutoHorizonCancelled(),
+                horizon: horizon,
+                backfillActive: progress?.active ?? false,
+                backfillDays: progress?.days ?? 0,
+                hasHistoricalResume: disk.loadHistoricalResume() != nil,
+                hasHistoricalUntil: disk.loadHistoricalUntil() != nil,
+                hasBackfillCursors: !disk.loadCursors().isEmpty
             )
         )
         switch action {
-        case .none:
+        case .alreadyDone:
             return
-        case .remember(let record):
+        case .clearPending(let record):
             disk.saveHorizon(record)
-        case .start(let since, let until, let days, let record):
-            startHorizonRead(since: since, until: until, days: days)
-            disk.saveHorizon(record)
+            disk.saveAutoHorizonCancelled()
+        case .markChecked:
+            disk.saveAutoHorizonCancelled()
+        case .cancelStartedExtension:
+            if let health {
+                health.resetBackfillCursors()
+            } else {
+                disk.saveCursors([:])
+                disk.saveBackfillUntils([:])
+            }
+            disk.saveHistoricalResume(nil)
+            disk.saveHistoricalUntil(nil)
+            disk.saveRewriteRowsSent(0)
+            disk.saveHorizon(HealthIngestHorizon.Record(days: HealthIngestHorizon.legacyDays))
+            disk.saveBackfillProgress(
+                HealthIngestPersistedBackfill(
+                    days: 0,
+                    windowStart: Date(timeIntervalSince1970: 0),
+                    rowsSent: 0,
+                    chosenDays: progress?.chosenDays ?? 7,
+                    active: false
+                )
+            )
+            stateLock.lock()
+            historicalResume = nil
+            historicalUntil = nil
+            rewriteRowsSent = 0
+            rewriteRowsSavedAt = nil
+            backfillRunning = false
+            backfillDayCount = 0
+            backfillWindowStart = nil
+            backfillRowsSent = 0
+            backfillSince = nil
+            healthKitReadOnLastPass = false
+            stateLock.unlock()
+            disk.saveAutoHorizonCancelled()
         }
-    }
-
-    private func horizonIsBusy(health: HealthIngestHealthKitReader) -> Bool {
-        stateLock.lock()
-        let queued = backfillSince != nil || backfillRunning || historicalResume != nil
-        stateLock.unlock()
-        if queued { return true }
-        return health.hasPendingBackfill(preferences: currentPreferences())
-    }
-
-    /// Continues a gap that was waiting for another pass. A phone with no stored
-    /// gap is left alone, so a normal rewind finishing does not start a year read.
-    private func resumeHorizonExtensionIfIdle() {
-        guard disk?.loadHorizon()?.pendingSince != nil else { return }
-        applyHorizonExtensionIfNeeded()
     }
 
     private func startHorizonRead(since: Date, until: Date?, days: Int) {
         guard let health, let disk else { return }
+        health.beginBackfill(since: since, until: until, preferences: currentPreferences())
         stateLock.lock()
         let resume = historicalResume
         stateLock.unlock()
-        guard resume == nil else { return }
-        health.beginBackfill(since: since, until: until, preferences: currentPreferences())
-        disk.saveHistoricalResume(since)
-        disk.saveHistoricalUntil(until)
+        // A Core Data rewrite that is already walking keeps its own cursor.
+        // The HealthKit window is still the requested gap.
+        if resume == nil {
+            disk.saveHistoricalResume(since)
+            disk.saveHistoricalUntil(until)
+            stateLock.lock()
+            historicalResume = since
+            historicalUntil = until
+            stateLock.unlock()
+        }
         stateLock.lock()
-        historicalResume = since
-        historicalUntil = until
         backfillRunning = true
         backfillDayCount = days
         backfillWindowStart = since
         backfillRowsSent = 0
+        healthKitReadOnLastPass = false
         stateLock.unlock()
         saveActiveBackfill()
         publishSnapshot(
@@ -795,6 +941,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             .debounce(for: .seconds(20), scheduler: DispatchQueue.global(qos: .utility))
             .sink { [weak self] _ in self?.poke() }
         refreshObservers()
+        startConnectivityWatch()
         loopTask = Task.detached(priority: .utility) { [weak self] in
             await self?.run()
         }
@@ -816,6 +963,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         contentCancellable?.cancel()
         contentCancellable = nil
         health?.stopObservers()
+        stopConnectivityWatch()
         broadcaster.unregister(SettingsObserver.self, observer: self)
         broadcaster.unregister(PreferencesObserver.self, observer: self)
     }
@@ -859,7 +1007,6 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             await queue.reconcileRejectedCount()
         }
         await applyMappingUpgradeIfNeeded()
-        applyHorizonExtensionIfNeeded()
         while !Task.isCancelled {
             let prefs = currentPreferences()
             let configured = HealthIngestOrigin.parse(prefs.baseURL) != nil && settingsStore.hasToken()
@@ -1119,54 +1266,56 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         }
         var attemptedHealthRead = false
         var healthReadMessages: [String] = []
-        if !failed, !mark.blocked, !Task.isCancelled {
-            // Health reads stream page by page into their own lane. They pause while that
-            // lane is backed up. Trio rows do not count toward this and are not paused by it.
-            let healthGate = HealthIngestReadGate.decide(
+        // A failed Trio flush used to skip this whole section, so the day counter
+        // sat on "Reading Health samples" while nothing was read. HealthKit still
+        // pauses at the lane's high water, and a locked phone still returns the
+        // pause line from the reader. Trio rows are not capped or dropped.
+        let healthPolicy = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: failed,
+                trioRowsWaiting: mark.blocked,
                 healthKitDepth: await queue.regularDepth(),
-                priorityDepth: await queue.priorityDepth(),
-                highWater: budget.backlogHighWater,
-                throttled: false
+                highWater: budget.backlogHighWater
             )
-            if healthGate.readHealthKit {
-                attemptedHealthRead = true
-                if health.hasPendingBackfill(preferences: prefs) {
-                    healthReadMessages.append(
-                        contentsOf: await health.backfill(
-                            preferences: prefs,
-                            pageLimit: budget.hkPageLimit,
-                            maxPages: budget.backfillPages,
-                            sink: { records in
-                                await enqueuePage(records, fromBackfill: true)
-                            }
-                        )
+        )
+        if healthPolicy.readHealthKit, !Task.isCancelled {
+            attemptedHealthRead = true
+            if health.hasPendingBackfill(preferences: prefs) {
+                healthReadMessages.append(
+                    contentsOf: await health.backfill(
+                        preferences: prefs,
+                        pageLimit: budget.hkPageLimit,
+                        maxPages: budget.backfillPages,
+                        sink: { records in
+                            await enqueuePage(records, fromBackfill: true)
+                        }
                     )
-                }
-                let locked = healthReadMessages.contains(where: HealthIngestStatus.isPausedUntilUnlock)
-                if !Task.isCancelled, !locked {
-                    healthReadMessages.append(
-                        contentsOf: await health.incremental(
-                            preferences: prefs,
-                            pageLimit: budget.hkPageLimit,
-                            maxPagesPerKind: budget.incrementalPages,
-                            sink: { records in
-                                await enqueuePage(records)
-                            }
-                        )
-                    )
-                }
-            }
-            if !Task.isCancelled {
-                let flush = await flushReadyBatches(
-                    queue: queue,
-                    origin: origin,
-                    token: token,
-                    deviceID: prefs.normalizedDeviceID,
-                    maxBatches: max(budget.flushBatches / 2, 1)
                 )
-                sentAny = sentAny || flush.sentAny
-                failed = failed || flush.failed
             }
+            let locked = healthReadMessages.contains(where: HealthIngestStatus.isPausedUntilUnlock)
+            if !Task.isCancelled, !locked {
+                healthReadMessages.append(
+                    contentsOf: await health.incremental(
+                        preferences: prefs,
+                        pageLimit: budget.hkPageLimit,
+                        maxPagesPerKind: budget.incrementalPages,
+                        sink: { records in
+                            await enqueuePage(records)
+                        }
+                    )
+                )
+            }
+        }
+        if healthPolicy.flushQueuedHealth, !Task.isCancelled {
+            let flush = await flushReadyBatches(
+                queue: queue,
+                origin: origin,
+                token: token,
+                deviceID: prefs.normalizedDeviceID,
+                maxBatches: max(budget.flushBatches / 2, 1)
+            )
+            sentAny = sentAny || flush.sentAny
+            failed = failed || flush.failed
         }
         applyHealthReadResult(attempted: attemptedHealthRead, messages: healthReadMessages)
         let readProblem = errors.first { !HealthIngestStatus.isPausedUntilUnlock($0) }
@@ -1185,6 +1334,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             setLastError(message)
             warning(.healthKit, "Health Ingest \(message)")
         }
+        setHealthKitReadHappened(attemptedHealthRead)
         let historyStillOpen = lockedHistoricalResume() != nil && lockedHistoricalUntil() != nil
         storeBackfillRunning(health.hasPendingBackfill(preferences: prefs) || historyStillOpen)
         let depth = await queue.depth()
@@ -1405,7 +1555,6 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         if date == nil {
             disk?.saveHistoricalUntil(nil)
             disk?.saveRewriteRowsSent(0)
-            resumeHorizonExtensionIfIdle()
         }
     }
 
@@ -1503,7 +1652,6 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             saveActiveBackfill()
         } else if !startQueued, hadWindow {
             clearActiveBackfill()
-            resumeHorizonExtensionIfIdle()
         }
     }
 
@@ -1560,6 +1708,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
 
     private func restoreBackfillProgress() {
         guard let health, let disk else { return }
+        cancelAutomaticHorizonIfNeeded()
         let stored = disk.loadBackfillProgress()
         let prefs = currentPreferences()
         let resolved = HealthIngestBackfillRestore.resolve(
@@ -1676,6 +1825,8 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         let start = backfillWindowStart
         let rows = backfillRowsSent
         let resume = diabetesResume
+        let error = lastError
+        let readHealth = healthKitReadOnLastPass
         stateLock.unlock()
         guard running, days > 0, let start else { return nil }
         let cursor = health?.oldestPendingCursor(preferences: preferences)
@@ -1685,8 +1836,17 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             frontier: frontier,
             days: days,
             rowsSent: rows,
-            phase: "Reading Health samples"
+            phase: HealthIngestBackfillPhase.label(
+                uploadsFailing: HealthIngestBackfillPhase.uploadsAreFailing(lastError: error),
+                healthKitReadHappened: readHealth
+            )
         )
+    }
+
+    func setHealthKitReadHappened(_ happened: Bool) {
+        stateLock.lock()
+        healthKitReadOnLastPass = happened
+        stateLock.unlock()
     }
 
     private func publishSnapshot(depth: Int, priorityDepth: Int, backfillDepth: Int = 0) {
@@ -1824,6 +1984,31 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         Task { await wake.signal() }
     }
 
+    /// `NWPathMonitor` calls this on every path update, including the current path at start.
+    /// A change to satisfied interrupts the upload backoff. An unsatisfied path does not.
+    func noteNetworkPath(satisfied: Bool) {
+        guard satisfied else { return }
+        stateLock.lock()
+        networkWakeCount += 1
+        stateLock.unlock()
+        poke()
+    }
+
+    private func startConnectivityWatch() {
+        guard pathMonitor == nil else { return }
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            self?.noteNetworkPath(satisfied: HealthIngestConnectivity.shouldWake(path.status))
+        }
+        monitor.start(queue: pathQueue)
+        pathMonitor = monitor
+    }
+
+    private func stopConnectivityWatch() {
+        pathMonitor?.cancel()
+        pathMonitor = nil
+    }
+
     private static func networkMessage(_ error: Error) -> String {
         if let urlError = error as? URLError {
             return "Could not reach the server (code \(urlError.code.rawValue))."
@@ -1838,6 +2023,13 @@ extension HealthIngestUploader: SettingsObserver {
 
 extension HealthIngestUploader: PreferencesObserver {
     func preferencesDidChange(_: Preferences) { poke() }
+}
+
+enum HealthIngestConnectivity {
+    /// A path that can carry packets. `requiresConnection` still cannot, so it does not wake the loop.
+    static func shouldWake(_ status: NWPath.Status) -> Bool {
+        status == .satisfied
+    }
 }
 
 struct HealthIngestClient {

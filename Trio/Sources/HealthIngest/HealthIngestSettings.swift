@@ -174,6 +174,29 @@ struct HealthIngestRejectGroup: Equatable, Identifiable {
     var id: String { "\(type)\n\(reason)" }
 }
 
+enum HealthIngestBackfillPhase {
+    static let readingHealthSamples = "Reading Health samples"
+    static let waitingForServer = "Waiting to reach the server"
+
+    /// The History line. A failed upload that has not read HealthKit yet is not "Reading".
+    static func label(uploadsFailing: Bool, healthKitReadHappened: Bool) -> String {
+        if uploadsFailing, !healthKitReadHappened {
+            return waitingForServer
+        }
+        return readingHealthSamples
+    }
+
+    /// Network and HTTP upload failures. A HealthKit read error is not one of these,
+    /// and a locked phone keeps its own pause line.
+    static func uploadsAreFailing(lastError: String?) -> Bool {
+        guard let lastError, !lastError.isEmpty else { return false }
+        if lastError.hasPrefix("Could not reach the server") { return true }
+        if lastError.hasPrefix("The server returned HTTP ") { return true }
+        if lastError == HealthIngestStatus.unreadableResponseError { return true }
+        return false
+    }
+}
+
 struct HealthIngestBackfillProgress: Equatable {
     var days: Int
     var day: Int
@@ -370,7 +393,8 @@ struct HealthIngestStatus: Equatable {
         (backfillRunning || isRewriting) && !holdsBackfill && !showsLastError
     }
 
-    /// "Reading Health samples" or the rewrite phase. The day counter stays up either way.
+    /// "Reading Health samples", "Waiting to reach the server", or the rewrite phase.
+    /// The day counter stays up either way.
     var showsBackfillPhase: Bool {
         backfillRunning && showsStatusSpinner && backfill != nil
     }

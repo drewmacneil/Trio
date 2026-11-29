@@ -1,0 +1,119 @@
+name: Health ingest tests (temporary)
+
+# Drop this file before merge. It is not part of the product change.
+# It compiles and runs tests on the same xcode-27 runner Build Trio uses for
+# its pre-archive test, with no signing identity, no secrets, and no upload.
+# workflow_dispatch is not used: that trigger is only offered for workflow
+# files on the default branch. A push to this branch runs the file as it
+# exists on the commit being pushed.
+
+on:
+  push:
+    branches:
+      - drew/health-ingest-manual-horizon-cd39
+
+concurrency:
+  group: health-ingest-tests-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Trio Tests
+    runs-on: xcode-27
+    timeout-minutes: 180
+    steps:
+      - name: Select Xcode version
+        run: sudo xcode-select --switch /Applications/Xcode_27.0.app/Contents/Developer
+
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Test
+        env:
+          CI: "true"
+          NSUnbufferedIO: YES
+        run: |
+          set -euo pipefail
+          echo "Testing $(git rev-parse HEAD)"
+          xcodebuild -version
+
+          snapshot="$(mktemp -d)"
+          git ls-files '*Package.resolved' > "$snapshot/list"
+          while IFS= read -r path; do
+            [[ -z "$path" ]] && continue
+            mkdir -p "$snapshot/$(dirname "$path")"
+            cp "$path" "$snapshot/$path"
+          done < "$snapshot/list"
+          restore_resolved() {
+            while IFS= read -r path; do
+              [[ -z "$path" ]] && continue
+              cp "$snapshot/$path" "$path"
+            done < "$snapshot/list"
+          }
+          trap restore_resolved EXIT
+
+          dest="$(xcrun simctl list devices available | awk '
+            /iPhone/ && $0 !~ /unavailable/ {
+              if (match($0, /\([0-9A-Fa-f-]{36}\)/)) {
+                print substr($0, RSTART + 1, RLENGTH - 2)
+                exit
+              }
+            }
+          ')"
+          if [[ -z "$dest" ]]; then
+            echo "::error::No available iPhone simulator on this runner"
+            exit 1
+          fi
+          echo "simulator: $dest"
+          xcrun simctl boot "$dest" || true
+
+          xcodebuild -resolvePackageDependencies \
+            -workspace Trio.xcworkspace \
+            -scheme "Trio Tests" \
+            -onlyUsePackageVersionsFromResolvedFile
+
+          # The Trio Tests scheme builds the app for the simulator and runs the
+          # unit tests, including HealthIngestTests. CI=true skips SwiftFormat.
+          # Ad-hoc signing keeps the test host off any Developer certificate.
+          xcodebuild \
+            -workspace Trio.xcworkspace \
+            -scheme "Trio Tests" \
+            -configuration Debug \
+            -destination "platform=iOS Simulator,id=${dest}" \
+            -onlyUsePackageVersionsFromResolvedFile \
+            -disableAutomaticPackageResolution \
+            -skipPackagePluginValidation \
+            -skipMacroValidation \
+            CI=true \
+            CODE_SIGN_IDENTITY=- \
+            CODE_SIGN_STYLE=Manual \
+            DEVELOPMENT_TEAM= \
+            PROVISIONING_PROFILE_SPECIFIER= \
+            COMPILER_INDEX_STORE_ENABLE=NO \
+            test \
+            2>&1 | tee xcodebuild-health-ingest.log
+
+      - name: Surface test errors
+        if: failure()
+        run: |
+          if [ -f xcodebuild-health-ingest.log ]; then
+            echo "::group::Errors"
+            grep -nE "error:|Undefined symbol|PhaseScriptExecution failed|The following build commands failed|BUILD FAILED|Testing failed:|\\*\\* TEST .*FAILED|Failing tests:" xcodebuild-health-ingest.log | tail -n 120 || echo "no matching error lines"
+            echo "::endgroup::"
+          else
+            echo "No xcodebuild log was written."
+          fi
+
+      - name: Upload test log
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: health-ingest-test-log
+          path: xcodebuild-health-ingest.log
+          if-no-files-found: ignore

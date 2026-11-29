@@ -404,6 +404,15 @@ final class HealthIngestDisk {
         save(record, name: "horizon.json")
     }
 
+    /// Written once the automatic year read has been cleared. A later launch does not clear a user pass.
+    func loadAutoHorizonCancelled() -> Bool {
+        load(Bool.self, name: "auto-horizon-cancelled.json") ?? false
+    }
+
+    func saveAutoHorizonCancelled() {
+        save(true, name: "auto-horizon-cancelled.json")
+    }
+
     /// Exclusive end of a HealthKit gap, keyed by record type. Missing keys read through now.
     func loadBackfillUntils() -> [String: Date] {
         load([String: Date].self, name: "backfill-until.json") ?? [:]
@@ -456,6 +465,12 @@ final class HealthIngestDisk {
     }
 }
 
+/// HealthKit reads pause once this many Health rows are queued. The Trio lane has no such cap.
+enum HealthIngestBacklog {
+    static let foregroundHighWater = 6000
+    static let backgroundHighWater = 1500
+}
+
 /// Which reads one pass may start. A HealthKit backlog never blocks Trio records.
 enum HealthIngestReadGate {
     struct Decision: Equatable {
@@ -478,6 +493,33 @@ enum HealthIngestReadGate {
         Decision(
             readDiabetes: !throttled && priorityDepth < priorityCap,
             readHealthKit: healthKitDepth < highWater
+        )
+    }
+}
+
+/// HealthKit enqueue while the Trio flush cannot reach the server.
+/// The Trio lane is not capped and its rows are not dropped. They still leave the queue first.
+enum HealthIngestCollectPolicy {
+    struct Input: Equatable {
+        var trioFlushFailed: Bool
+        /// Trio rows are still queued after the drain. Set when the drain stopped for a failure or a backoff.
+        var trioRowsWaiting: Bool
+        var healthKitDepth: Int
+        var highWater: Int
+    }
+
+    struct Decision: Equatable {
+        var readHealthKit: Bool
+        /// Post rows that are already queued. Stays off after a failed flush so Health rows are not sent ahead of Trio.
+        var flushQueuedHealth: Bool
+    }
+
+    static func decide(_ input: Input) -> Decision {
+        let holdForTrio = input.trioRowsWaiting && !input.trioFlushFailed
+        let underCap = input.healthKitDepth < input.highWater
+        return Decision(
+            readHealthKit: underCap && !holdForTrio,
+            flushQueuedHealth: !input.trioFlushFailed && !holdForTrio
         )
     }
 }

@@ -1,6 +1,7 @@
 import Foundation
 import HealthKit
 import LocalAuthentication
+import Network
 import Testing
 
 @testable import Trio
@@ -1670,6 +1671,139 @@ import Testing
         #expect(background.readHealthKit)
     }
 
+    @Test func healthReadsContinueWhileTheTrioFlushIsFailingAndStayUnderTheCap() {
+        #expect(HealthIngestBacklog.foregroundHighWater == 6000)
+        #expect(HealthIngestBacklog.backgroundHighWater == 1500)
+        #expect(HealthIngestReadGate.priorityCap == 2000)
+
+        let outage = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: true,
+                trioRowsWaiting: true,
+                healthKitDepth: 0,
+                highWater: HealthIngestBacklog.foregroundHighWater
+            )
+        )
+        #expect(outage.readHealthKit)
+        #expect(!outage.flushQueuedHealth)
+
+        let underBackgroundCap = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: true,
+                trioRowsWaiting: false,
+                healthKitDepth: HealthIngestBacklog.backgroundHighWater - 1,
+                highWater: HealthIngestBacklog.backgroundHighWater
+            )
+        )
+        #expect(underBackgroundCap.readHealthKit)
+        let backgroundFull = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: true,
+                trioRowsWaiting: false,
+                healthKitDepth: HealthIngestBacklog.backgroundHighWater,
+                highWater: HealthIngestBacklog.backgroundHighWater
+            )
+        )
+        #expect(!backgroundFull.readHealthKit)
+        #expect(!backgroundFull.flushQueuedHealth)
+
+        let foregroundFull = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: true,
+                trioRowsWaiting: true,
+                healthKitDepth: HealthIngestBacklog.foregroundHighWater,
+                highWater: HealthIngestBacklog.foregroundHighWater
+            )
+        )
+        #expect(!foregroundFull.readHealthKit)
+
+        let trioFirst = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: false,
+                trioRowsWaiting: true,
+                healthKitDepth: 0,
+                highWater: HealthIngestBacklog.foregroundHighWater
+            )
+        )
+        #expect(!trioFirst.readHealthKit)
+        #expect(!trioFirst.flushQueuedHealth)
+
+        let caughtUp = HealthIngestCollectPolicy.decide(
+            HealthIngestCollectPolicy.Input(
+                trioFlushFailed: false,
+                trioRowsWaiting: false,
+                healthKitDepth: HealthIngestBacklog.foregroundHighWater,
+                highWater: HealthIngestBacklog.foregroundHighWater
+            )
+        )
+        #expect(!caughtUp.readHealthKit)
+        #expect(caughtUp.flushQueuedHealth)
+    }
+
+    @Test func historyPhaseWaitsForTheServerUntilHealthKitIsRead() throws {
+        #expect(
+            HealthIngestBackfillPhase.label(uploadsFailing: true, healthKitReadHappened: false)
+                == HealthIngestBackfillPhase.waitingForServer
+        )
+        #expect(
+            HealthIngestBackfillPhase.label(uploadsFailing: true, healthKitReadHappened: true)
+                == HealthIngestBackfillPhase.readingHealthSamples
+        )
+        #expect(
+            HealthIngestBackfillPhase.label(uploadsFailing: false, healthKitReadHappened: false)
+                == HealthIngestBackfillPhase.readingHealthSamples
+        )
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: "Could not reach the server (code -1009)."))
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: "The server returned HTTP 500."))
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.unreadableResponseError))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.pausedUntilUnlock))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.tokenRejectedError))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: "workout timed out"))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: nil))
+
+        var preferences = HealthIngestPreferences.initial
+        preferences.enabled = true
+        let disk = try makeDisk()
+        disk.saveAnchors([HealthIngestType.heartRate: try archivedAnchor(6)])
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        uploader.startRequestedHorizonBackfill()
+        #expect(uploader.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.readingHealthSamples)
+
+        uploader.applyHealthReadResult(
+            attempted: false,
+            messages: ["Could not reach the server (code -1009)."]
+        )
+        #expect(uploader.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.waitingForServer)
+        #expect(uploader.currentSnapshot().stateTitle == "Backfilling")
+
+        uploader.setHealthKitReadHappened(true)
+        #expect(uploader.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.readingHealthSamples)
+
+        let pausedDisk = try makeDisk()
+        pausedDisk.saveAnchors([HealthIngestType.heartRate: try archivedAnchor(7)])
+        let paused = HealthIngestUploader(relaunchFrom: pausedDisk, preferences: preferences)
+        paused.startRequestedHorizonBackfill()
+        paused.applyHealthReadResult(attempted: false, messages: [HealthIngestStatus.pausedUntilUnlock])
+        #expect(paused.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.readingHealthSamples)
+        #expect(paused.currentSnapshot().lastError == HealthIngestStatus.pausedUntilUnlock)
+    }
+
+    @Test func satisfiedNetworkPathWakesTheUploader() throws {
+        #expect(HealthIngestConnectivity.shouldWake(.satisfied))
+        #expect(!HealthIngestConnectivity.shouldWake(.unsatisfied))
+        #expect(!HealthIngestConnectivity.shouldWake(.requiresConnection))
+        let uploader = HealthIngestUploader(relaunchFrom: try makeDisk(), preferences: .initial)
+        #expect(uploader.networkWakeCount == 0)
+        uploader.noteNetworkPath(satisfied: HealthIngestConnectivity.shouldWake(.unsatisfied))
+        #expect(uploader.networkWakeCount == 0)
+        uploader.noteNetworkPath(satisfied: HealthIngestConnectivity.shouldWake(.requiresConnection))
+        #expect(uploader.networkWakeCount == 0)
+        uploader.noteNetworkPath(satisfied: HealthIngestConnectivity.shouldWake(.satisfied))
+        #expect(uploader.networkWakeCount == 1)
+        uploader.noteNetworkPath(satisfied: true)
+        #expect(uploader.networkWakeCount == 2)
+    }
+
     @Test func priorityLaneSurvivesRestart() async throws {
         let disk = try makeDisk()
         let queue = HealthIngestQueue(disk: disk)
@@ -3243,7 +3377,7 @@ import Testing
         #expect(lostRecord.pendingSince == nil)
     }
 
-    @Test func finishedBackfillExtendsOnceWithoutRereadingTheLastNinetyDays() throws {
+    @Test func launchDoesNotStartTheYearAndABackfillTapReadsOnlyTheGap() async throws {
         let disk = try makeDisk()
         let anchor = try archivedAnchor(9)
         let anchorKey = HealthIngestType.heartRate
@@ -3251,76 +3385,95 @@ import Testing
         disk.saveAnchors([anchorKey: anchor])
         var preferences = HealthIngestPreferences.initial
         preferences.enabled = true
-        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
-        uploader.applyHorizonExtensionIfNeeded()
+        let launched = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        let idle = launched.publishRelaunchStatus()
+        #expect(!idle.backfillRunning)
+        #expect(idle.backfill == nil)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadBackfillUntils().isEmpty)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadHorizon() == nil)
+        #expect(disk.loadAutoHorizonCancelled())
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
 
+        await launched.backfill(days: 365)
         let now = Date()
         let cursor = try #require(disk.loadCursors()[anchorKey])
         let until = try #require(disk.loadBackfillUntils()[anchorKey])
         #expect(abs(now.timeIntervalSince(cursor) - Double(HealthIngestHorizon.days) * 24 * 3600) < 30)
         #expect(abs(now.timeIntervalSince(until) - Double(HealthIngestHorizon.legacyDays) * 24 * 3600) < 30)
-        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
         #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
         let resume = try #require(disk.loadHistoricalResume())
         let limit = try #require(disk.loadHistoricalUntil())
         #expect(abs(resume.timeIntervalSince(cursor)) < 5)
         #expect(abs(limit.timeIntervalSince(until)) < 5)
-        let stored = try #require(disk.loadHorizon())
-        #expect(stored.days == HealthIngestHorizon.days)
-        #expect(stored.pendingSince == nil)
-        let snapshot = uploader.currentSnapshot()
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
+        #expect(disk.loadHorizon()?.pendingSince == nil)
+        let snapshot = launched.currentSnapshot()
         #expect(snapshot.backfillRunning)
         #expect(snapshot.backfill?.days == HealthIngestHorizon.days)
         #expect(snapshot.stateTitle == "Backfilling")
-        #expect(snapshot.backfill?.phase == "Reading Health samples")
-
-        let cursors = disk.loadCursors()
-        uploader.applyHorizonExtensionIfNeeded()
-        #expect(disk.loadCursors() == cursors)
-        #expect(disk.loadHorizon()?.pendingSince == nil)
+        #expect(snapshot.backfill?.phase == HealthIngestBackfillPhase.readingHealthSamples)
         #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+        #expect(!HealthIngestHorizon.requestsYear(90))
+        #expect(HealthIngestHorizon.requestsYear(365))
     }
 
-    @Test func horizonWaitsForAnInProgressBackfillThenStartsTheStoredGap() throws {
+    @Test func shorterBackfillDoesNotOpenTheYearGap() async throws {
+        var preferences = HealthIngestPreferences.initial
+        preferences.enabled = true
         let disk = try makeDisk()
-        let existing = Date(timeIntervalSince1970: 1_700_000_000)
-        let anchor = try archivedAnchor(3)
-        disk.saveAnchors([HealthIngestType.heartRate: anchor])
-        disk.saveCursors([HealthIngestType.heartRate: existing])
+        disk.saveAnchors([HealthIngestType.heartRate: try archivedAnchor(4)])
         disk.saveMappingVersion(HealthIngestWire.mappingVersion)
-        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
-        uploader.applyHorizonExtensionIfNeeded()
-
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == existing)
-        #expect(disk.loadHistoricalResume() == nil)
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        await uploader.backfill(days: 90)
         #expect(disk.loadBackfillUntils().isEmpty)
-        let pending = try #require(disk.loadHorizon())
-        #expect(pending.days == HealthIngestHorizon.legacyDays)
-        let gapStart = try #require(pending.pendingSince)
-        let gapEnd = try #require(pending.pendingUntil)
-
-        uploader.applyHorizonExtensionIfNeeded()
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == existing)
-        #expect(disk.loadHorizon()?.pendingSince == gapStart)
-
-        disk.saveCursors([:])
-        let idle = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
-        idle.applyHorizonExtensionIfNeeded()
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == gapStart)
-        #expect(disk.loadBackfillUntils()[HealthIngestType.heartRate] == gapEnd)
-        #expect(disk.loadHistoricalResume() == gapStart)
-        #expect(disk.loadHistoricalUntil() == gapEnd)
-        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
-        #expect(disk.loadHorizon()?.pendingSince == nil)
-        #expect(try unarchivedAnchor(disk.loadAnchors()[HealthIngestType.heartRate]) != nil)
+        #expect(disk.loadHistoricalUntil() == nil)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadHorizon() == nil)
+        #expect(disk.loadBackfillProgress()?.active == true)
+        #expect(disk.loadBackfillProgress()?.days == 90)
+        #expect(uploader.currentSnapshot().backfill?.days == 90)
+        #expect(uploader.currentSnapshot().backfillRunning)
     }
 
-    @Test func phoneWithoutAnchorsReadsTheFullYear() throws {
+    @Test func automaticFullYearWithoutAnchorsIsClearedOnLaunch() throws {
         let disk = try makeDisk()
+        let start = Date().addingTimeInterval(-Double(HealthIngestHorizon.days) * 24 * 3600)
+        disk.saveCursors([HealthIngestType.workout: start])
+        disk.saveHistoricalResume(start)
+        disk.saveHorizon(HealthIngestHorizon.Record(days: HealthIngestHorizon.days))
+        disk.saveBackfillProgress(
+            HealthIngestPersistedBackfill(
+                days: 365,
+                windowStart: start,
+                rowsSent: 0,
+                chosenDays: 7,
+                active: true
+            )
+        )
         disk.saveMappingVersion(HealthIngestWire.mappingVersion)
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
-        uploader.applyHorizonExtensionIfNeeded()
+        let status = uploader.publishRelaunchStatus()
+        #expect(!status.backfillRunning)
+        #expect(status.rewrite == nil)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.legacyDays)
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+        #expect(disk.loadAutoHorizonCancelled())
+    }
 
+    @Test func phoneWithoutAnchorsReadsTheFullYearOnlyAfterBackfillIsTapped() throws {
+        let disk = try makeDisk()
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
+        let launched = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let idle = launched.publishRelaunchStatus()
+        #expect(!idle.backfillRunning)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadAutoHorizonCancelled())
+
+        launched.startRequestedHorizonBackfill()
         let cursor = try #require(disk.loadCursors()[HealthIngestType.workout])
         #expect(abs(Date().timeIntervalSince(cursor) - Double(HealthIngestHorizon.days) * 24 * 3600) < 30)
         #expect(disk.loadBackfillUntils()[HealthIngestType.workout] == nil)
@@ -3329,6 +3482,250 @@ import Testing
         #expect(abs(resume.timeIntervalSince(cursor)) < 5)
         #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
         #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+    }
+
+    @Test func automaticYearExtensionIsClearedOnceAndAUserPassSurvivesRelaunch() throws {
+        let disk = try makeDisk()
+        let anchorKey = HealthIngestType.heartRate
+        let anchor = try archivedAnchor(11)
+        let now = Date()
+        let gapStart = now.addingTimeInterval(-Double(HealthIngestHorizon.days) * 24 * 3600)
+        let gapEnd = now.addingTimeInterval(-Double(HealthIngestHorizon.legacyDays) * 24 * 3600)
+        let diabetesResume = Date(timeIntervalSince1970: 1_700_000_000)
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
+        disk.saveAnchors([anchorKey: anchor])
+        disk.saveCursors([anchorKey: gapStart])
+        disk.saveBackfillUntils([anchorKey: gapEnd])
+        disk.saveHistoricalResume(gapStart)
+        disk.saveHistoricalUntil(gapEnd)
+        disk.saveHorizon(HealthIngestHorizon.Record(days: HealthIngestHorizon.days))
+        disk.saveBackfillProgress(
+            HealthIngestPersistedBackfill(
+                days: HealthIngestHorizon.days,
+                windowStart: gapStart,
+                rowsSent: 0,
+                chosenDays: 7,
+                active: true
+            )
+        )
+        disk.saveDiabetesResume(diabetesResume)
+        disk.saveUploadedIDs(["glucose": ["cgm:kept"]])
+        disk.saveRewriteRowsSent(40)
+
+        var preferences = HealthIngestPreferences.initial
+        preferences.enabled = true
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        let cleared = uploader.publishRelaunchStatus()
+        #expect(!cleared.backfillRunning)
+        #expect(cleared.backfill == nil)
+        #expect(cleared.rewrite == nil)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadBackfillUntils().isEmpty)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadHistoricalUntil() == nil)
+        #expect(disk.loadRewriteRowsSent() == 0)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.legacyDays)
+        #expect(disk.loadHorizon()?.pendingSince == nil)
+        #expect(disk.loadBackfillProgress()?.active == false)
+        #expect(disk.loadBackfillProgress()?.chosenDays == 7)
+        #expect(disk.loadAutoHorizonCancelled())
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+        #expect(disk.loadDiabetesResume() == diabetesResume)
+        #expect(disk.loadUploadedIDs()["glucose"] == ["cgm:kept"])
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+
+        uploader.cancelAutomaticHorizonIfNeeded()
+        #expect(disk.loadCursors().isEmpty)
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+
+        uploader.startRequestedHorizonBackfill()
+        let userCursor = try #require(disk.loadCursors()[anchorKey])
+        let userUntil = try #require(disk.loadBackfillUntils()[anchorKey])
+        let userResume = try #require(disk.loadHistoricalResume())
+        let userLimit = try #require(disk.loadHistoricalUntil())
+        #expect(abs(Date().timeIntervalSince(userCursor) - Double(HealthIngestHorizon.days) * 24 * 3600) < 30)
+        #expect(abs(Date().timeIntervalSince(userUntil) - Double(HealthIngestHorizon.legacyDays) * 24 * 3600) < 30)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
+        #expect(disk.loadBackfillProgress()?.active == true)
+        #expect(disk.loadDiabetesResume() == diabetesResume)
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+
+        uploader.cancelAutomaticHorizonIfNeeded()
+        #expect(disk.loadCursors()[anchorKey] == userCursor)
+        #expect(disk.loadBackfillUntils()[anchorKey] == userUntil)
+        #expect(disk.loadHistoricalResume() == userResume)
+        #expect(disk.loadHistoricalUntil() == userLimit)
+
+        let restarted = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        let kept = restarted.publishRelaunchStatus()
+        #expect(kept.backfillRunning)
+        #expect(kept.backfill?.days == HealthIngestHorizon.days)
+        #expect(disk.loadCursors()[anchorKey] == userCursor)
+        #expect(disk.loadBackfillUntils()[anchorKey] == userUntil)
+        #expect(disk.loadHistoricalResume() == userResume)
+        #expect(disk.loadHistoricalUntil() == userLimit)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+        #expect(disk.loadDiabetesResume() == diabetesResume)
+        #expect(disk.loadUploadedIDs()["glucose"] == ["cgm:kept"])
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+    }
+
+    @Test func storedPendingExtensionIsDroppedWithoutMovingAnOpenBackfill() throws {
+        let disk = try makeDisk()
+        let anchorKey = HealthIngestType.heartRate
+        let anchor = try archivedAnchor(3)
+        let cursor = Date(timeIntervalSince1970: 1_700_000_000)
+        let pendingSince = Date(timeIntervalSince1970: 1_600_000_000)
+        let pendingUntil = Date(timeIntervalSince1970: 1_680_000_000)
+        disk.saveAnchors([anchorKey: anchor])
+        disk.saveCursors([anchorKey: cursor])
+        disk.saveHorizon(
+            HealthIngestHorizon.Record(
+                days: HealthIngestHorizon.legacyDays,
+                pendingSince: pendingSince,
+                pendingUntil: pendingUntil
+            )
+        )
+        disk.saveBackfillProgress(
+            HealthIngestPersistedBackfill(
+                days: 14,
+                windowStart: cursor,
+                rowsSent: 12,
+                chosenDays: 14,
+                active: true
+            )
+        )
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let status = uploader.publishRelaunchStatus()
+        #expect(status.backfillRunning)
+        #expect(status.backfill?.days == 14)
+        #expect(disk.loadCursors()[anchorKey] == cursor)
+        #expect(disk.loadBackfillUntils().isEmpty)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.legacyDays)
+        #expect(disk.loadHorizon()?.pendingSince == nil)
+        #expect(disk.loadAutoHorizonCancelled())
+        #expect(try unarchivedAnchor(disk.loadAnchors()[anchorKey]) != nil)
+
+        let again = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let kept = again.publishRelaunchStatus()
+        #expect(kept.backfillRunning)
+        #expect(disk.loadCursors()[anchorKey] == cursor)
+        #expect(disk.loadHorizon()?.pendingSince == nil)
+    }
+
+    @Test func manualBackfillWithoutAHorizonSurvivesLaunch() throws {
+        let disk = try makeDisk()
+        let cursor = Date(timeIntervalSince1970: 1_720_000_000)
+        disk.saveAnchors([HealthIngestType.heartRate: try archivedAnchor(2)])
+        disk.saveCursors([HealthIngestType.heartRate: cursor])
+        disk.saveBackfillProgress(
+            HealthIngestPersistedBackfill(
+                days: 7,
+                windowStart: cursor,
+                rowsSent: 3,
+                chosenDays: 7,
+                active: true
+            )
+        )
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let status = uploader.publishRelaunchStatus()
+        #expect(status.backfillRunning)
+        #expect(status.backfill?.days == 7)
+        #expect(status.backfill?.rowsSent == 3)
+        #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
+        #expect(disk.loadAutoHorizonCancelled())
+        #expect(try unarchivedAnchor(disk.loadAnchors()[HealthIngestType.heartRate]) != nil)
+        let restarted = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let kept = restarted.publishRelaunchStatus()
+        #expect(kept.backfillRunning)
+        #expect(kept.backfill?.days == 7)
+        #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+    }
+
+    @Test func finishedYearAndMappingRewindAreNotResetOnLaunch() throws {
+        let disk = try makeDisk()
+        let anchor = try archivedAnchor(8)
+        let rewind = Date(timeIntervalSince1970: 1_710_000_000)
+        disk.saveAnchors([HealthIngestType.heartRate: anchor])
+        disk.saveHorizon(HealthIngestHorizon.Record(days: HealthIngestHorizon.days))
+        disk.saveHistoricalResume(rewind)
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let status = uploader.publishRelaunchStatus()
+        #expect(!status.backfillRunning)
+        #expect(status.rewrite != nil)
+        #expect(disk.loadHistoricalResume() == rewind)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
+        #expect(disk.loadAutoHorizonCancelled())
+        #expect(try unarchivedAnchor(disk.loadAnchors()[HealthIngestType.heartRate]) != nil)
+
+        uploader.startRequestedHorizonBackfill()
+        #expect(disk.loadHistoricalResume() == rewind)
+        #expect(disk.loadBackfillUntils()[HealthIngestType.heartRate] != nil)
+        #expect(disk.loadHorizon()?.days == HealthIngestHorizon.days)
+        #expect(try unarchivedAnchor(disk.loadAnchors()[HealthIngestType.heartRate]) != nil)
+    }
+
+    @Test func migrationPlanClearsAnAutomaticPassOnce() {
+        let started = HealthIngestHorizonMigration.Input(
+            alreadyCancelled: false,
+            horizon: HealthIngestHorizon.Record(days: 365),
+            backfillActive: true,
+            backfillDays: 365,
+            hasHistoricalResume: true,
+            hasHistoricalUntil: true,
+            hasBackfillCursors: true
+        )
+        #expect(HealthIngestHorizonMigration.plan(started) == .cancelStartedExtension)
+        var done = started
+        done.alreadyCancelled = true
+        #expect(HealthIngestHorizonMigration.plan(done) == .alreadyDone)
+
+        let pending = HealthIngestHorizonMigration.Input(
+            alreadyCancelled: false,
+            horizon: HealthIngestHorizon.Record(
+                days: 90,
+                pendingSince: Date(timeIntervalSince1970: 10),
+                pendingUntil: Date(timeIntervalSince1970: 20)
+            ),
+            backfillActive: true,
+            backfillDays: 14,
+            hasHistoricalResume: false,
+            hasHistoricalUntil: false,
+            hasBackfillCursors: true
+        )
+        #expect(
+            HealthIngestHorizonMigration.plan(pending)
+                == .clearPending(HealthIngestHorizon.Record(days: 90))
+        )
+
+        let finished = HealthIngestHorizonMigration.Input(
+            alreadyCancelled: false,
+            horizon: HealthIngestHorizon.Record(days: 365),
+            backfillActive: false,
+            backfillDays: 0,
+            hasHistoricalResume: false,
+            hasHistoricalUntil: false,
+            hasBackfillCursors: false
+        )
+        #expect(HealthIngestHorizonMigration.plan(finished) == .markChecked)
+
+        let rewrite = HealthIngestHorizonMigration.Input(
+            alreadyCancelled: false,
+            horizon: HealthIngestHorizon.Record(days: 365),
+            backfillActive: false,
+            backfillDays: 0,
+            hasHistoricalResume: true,
+            hasHistoricalUntil: false,
+            hasBackfillCursors: false
+        )
+        #expect(HealthIngestHorizonMigration.plan(rewrite) == .markChecked)
     }
 
     @Test func historicalGapStopsAtTheCoveredEdgeAndReadsLiveFirst() async throws {

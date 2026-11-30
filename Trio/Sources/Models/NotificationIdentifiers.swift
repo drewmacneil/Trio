@@ -3,6 +3,12 @@ import UserNotifications
 
 enum NotificationCategoryIdentifier: String {
     case trioAlert = "Trio.alert"
+    case mealTimeReminder = "Trio.mealTimeReminder"
+}
+
+enum MealTimeReminderNotification {
+    /// Records a timestamp. It is not a snooze action.
+    static let eatingNow = "Trio.mealTimeReminder.eatingNow"
 }
 
 enum NotificationResponseAction: String, CaseIterable {
@@ -59,6 +65,29 @@ enum NotificationCategoryFactory {
         return UNNotificationCategory(
             identifier: NotificationCategoryIdentifier.trioAlert.rawValue,
             actions: snoozeActions,
+            intentIdentifiers: [],
+            options: [.customDismissAction]
+        )
+    }
+
+    /// Same snooze actions as the glucose category, plus Eating now.
+    /// `.customDismissAction` stays so a swipe is still delivered and still snoozes.
+    static func createMealTimeReminderCategory() -> UNNotificationCategory {
+        let snoozeActions = NotificationResponseAction.allCases.map { action in
+            UNNotificationAction(
+                identifier: action.rawValue,
+                title: action.localizedTitle,
+                options: []
+            )
+        }
+        let eatingNow = UNNotificationAction(
+            identifier: MealTimeReminderNotification.eatingNow,
+            title: String(localized: "Eating now", comment: "The meal has started. Records the time only."),
+            options: []
+        )
+        return UNNotificationCategory(
+            identifier: NotificationCategoryIdentifier.mealTimeReminder.rawValue,
+            actions: [eatingNow] + snoozeActions,
             intentIdentifiers: [],
             options: [.customDismissAction]
         )

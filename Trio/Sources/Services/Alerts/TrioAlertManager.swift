@@ -373,6 +373,9 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
     // MARK: - Acknowledgement
 
     func handleAcknowledgement(identifier: Alert.Identifier) {
+        if identifier == .mealTimeReminderEat {
+            HealthIngestMealReminder.noteDismissed(at: Date())
+        }
         modalScheduler.unschedule(identifier: identifier)
         userNotificationScheduler.unschedule(identifier: identifier)
         Task { @MainActor in
@@ -424,6 +427,17 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
             let alertId = userInfo[AlertUserInfoKey.alertIdentifier.rawValue] as? String
         else { return }
         let identifier = Alert.Identifier(managerIdentifier: managerId, alertIdentifier: alertId)
+
+        // Eating now records the time and acknowledges. It does not start the global snooze
+        // that a tap, a swipe, or a snooze action on this reminder still starts.
+        if identifier == .mealTimeReminderEat,
+           response.actionIdentifier == MealTimeReminderNotification.eatingNow
+        {
+            HealthIngestMealReminder.noteEatingNow(at: Date())
+            handleAcknowledgement(identifier: identifier)
+            userNotificationScheduler.unschedule(identifier: identifier)
+            return
+        }
 
         // Clearing an alert is always a snooze, never a permanent dismissal:
         // the chosen duration if the user picked one, the quick 15 minutes for
@@ -626,6 +640,9 @@ extension BaseTrioAlertManager: TrioModalAlertResponder, TrioUserNotificationAle
     }
 
     func alertDidFire(_ alert: Alert) {
+        if alert.identifier == .mealTimeReminderEat {
+            HealthIngestMealReminder.noteFired(observed: true, at: Date())
+        }
         playCriticalAudioFallbackIfNeeded(alert, muted: muter.shouldMute(at: Date()))
     }
 

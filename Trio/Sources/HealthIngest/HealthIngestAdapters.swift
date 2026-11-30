@@ -13,7 +13,7 @@ enum HealthIngestGlucose {
 
 struct HealthIngestReadResult {
     var records: [HealthIngestRecord] = []
-    var errors: [String] = []
+    var errors: [HealthIngestFailure] = []
     /// Record ids currently in storage, only for types that were scanned. An empty set means none remain.
     var liveIDs: [String: Set<String>] = [:]
 }
@@ -105,7 +105,7 @@ struct HealthIngestDiabetesAdapter {
         do {
             result.records.append(contentsOf: try await body())
         } catch {
-            result.errors.append("Could not read \(label)")
+            result.errors.append(HealthIngestFailure(kind: .read, message: "Could not read \(label)"))
             warning(.healthKit, "Health Ingest \(label) read failed", error: error)
         }
     }
@@ -260,7 +260,7 @@ struct HealthIngestDiabetesAdapter {
         request.relationshipKeyPathsForPrefetching = ["forecasts", "forecasts.forecastValues"]
         request.fetchBatchSize = 32
         return try await context.perform {
-            try context.fetch(request).compactMap(Self.mapLoop)
+            Self.loopRecords(from: try context.fetch(request))
         }
     }
 
@@ -457,6 +457,12 @@ struct HealthIngestDiabetesAdapter {
         return record(type: HealthIngestType.pumpEvent, id: sourceID, start: start, end: nil, payload: payload)
     }
 
+    /// SMB with no phone, watch, or remote link is `automatic`. Other unlinked boluses omit the field.
+    static func bolusSource(linked: String?, isSMB: Bool) -> String? {
+        if let linked { return linked }
+        return isSMB ? "automatic" : nil
+    }
+
     private static func mapBolus(_ event: PumpEventStored, sourceID: String, start: Date) -> HealthIngestRecord {
         let bolus = event.bolus
         let smb = bolus?.isSMB ?? false
@@ -470,7 +476,7 @@ struct HealthIngestDiabetesAdapter {
             programmedUnits: bolus?.programmedAmount?.doubleValue,
             at: start
         )
-        let bolusSource = link?.source ?? ((bolus?.isSMB == true) ? "automatic" : nil)
+        let bolusSource = Self.bolusSource(linked: link?.source, isSMB: bolus?.isSMB == true)
         let decisionJSON: HealthIngestJSON? = {
             guard let id = link?.decisionId, !id.isEmpty else { return nil }
             return .string(id)
@@ -539,7 +545,6 @@ struct HealthIngestDiabetesAdapter {
         let fat: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.fat)
         let protein: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.protein)
         let note: HealthIngestJSON? = row.note.flatMap { note in note.isEmpty ? nil : .string(note) }
-        let fpu: HealthIngestJSON? = row.isFPU ? .bool(true) : nil
         let fpuID: HealthIngestJSON? = row.fpuID.map { .string($0.uuidString) }
         let times = row.id.map { HealthIngestTherapy.carbTimes(id: $0.uuidString) }
         let payload = HealthIngestJSON.object([
@@ -547,7 +552,7 @@ struct HealthIngestDiabetesAdapter {
             "fatGrams": fat,
             "proteinGrams": protein,
             "note": note,
-            "isFPU": fpu,
+            "isFPU": .bool(row.isFPU),
             "fpuID": fpuID,
             "enteredAt": times?.enteredAt.map { .string(HealthIngestTime.string(from: $0)) },
             "editedAt": times?.editedAt.map { .string(HealthIngestTime.string(from: $0)) }
@@ -705,7 +710,24 @@ struct HealthIngestDiabetesAdapter {
         )
     }
 
-    private static func mapLoop(_ row: OrefDetermination) -> HealthIngestRecord? {
+    /// Live upload and Core Data resend. There is no second serializer.
+    /// `OrefDetermination` does not store minPredBG, minGuardBG, effectiveProfileId,
+    /// or profileISF. Those come from the capture note or `loop-fields.json`.
+    /// The field file and the note ring are decoded once for the whole batch.
+    static func loopRecords(from rows: [OrefDetermination]) -> [HealthIngestRecord] {
+        let cache = HealthIngestLoopCapture.beginRead()
+        defer { HealthIngestLoopCapture.endRead() }
+        return rows.compactMap { mapLoop($0, cache: cache) }
+    }
+
+    static func loopRecord(from row: OrefDetermination) -> HealthIngestRecord? {
+        loopRecords(from: [row]).first
+    }
+
+    private static func mapLoop(
+        _ row: OrefDetermination,
+        cache: HealthIngestLoopCapture.FieldCache
+    ) -> HealthIngestRecord? {
         let start = row.deliverAt ?? row.timestamp
         guard let start else { return nil }
         let curves = ["iob", "cob", "zt", "uam"]
@@ -716,7 +738,8 @@ struct HealthIngestDiabetesAdapter {
                 .map { HealthIngestJSON.number(Double($0.value)) } ?? []
             predictions[name] = .array(values)
         }
-        let note = HealthIngestLoopCapture.lookup(start: start)
+        let note = cache.note(matching: start)
+        let kept = cache.kept(matching: start)
         var determinationFields: [String: HealthIngestJSON?] = [
             "reason": row.reason.map { .string($0) } ?? .null,
             "iob": .decimal(row.iob),
@@ -744,13 +767,20 @@ struct HealthIngestDiabetesAdapter {
                 determinationFields[key] = value
             }
         }
+        if determinationFields["minPredBG"] == nil, let value = kept?.minPredBG {
+            determinationFields["minPredBG"] = .number(value)
+        }
+        if determinationFields["minGuardBG"] == nil, let value = kept?.minGuardBG {
+            determinationFields["minGuardBG"] = .number(value)
+        }
         let enacted = Self.enactedPayload(row)
         let payload = Self.loopPayload(
             row: row,
             predictions: predictions,
             determination: .object(determinationFields),
             enacted: enacted,
-            note: note
+            note: note,
+            kept: kept
         )
         return record(
             type: HealthIngestType.loopCycle,
@@ -842,7 +872,8 @@ struct HealthIngestDiabetesAdapter {
         predictions: [String: HealthIngestJSON],
         determination: HealthIngestJSON,
         enacted: HealthIngestJSON,
-        note: HealthIngestLoopCapture.Note?
+        note: HealthIngestLoopCapture.Note?,
+        kept: HealthIngestLoopCapture.KeptFields?
     ) -> HealthIngestJSON {
         let iob: HealthIngestJSON? = .decimal(row.iob)
         let cob: HealthIngestJSON = .number(Double(row.cob))
@@ -860,13 +891,29 @@ struct HealthIngestDiabetesAdapter {
             "reason": reason,
             "predictions": .object(predictions),
             "enacted": enacted,
-            "effectiveProfileId": note?.effectiveProfileId.map { .string($0) },
+            "effectiveProfileId": (kept?.effectiveProfileId ?? note?.effectiveProfileId).map { .string($0) },
             "timeZone": .string(zone),
             "appGitSha": HealthIngestBuild.gitSha.map { .string($0) },
             "dynamicIsf": note?.dynamicIsf,
             "iobBreakdown": note?.iobBreakdown,
-            "meal": note?.meal
+            "meal": note?.meal,
+            "insulinReq": .decimal(row.insulinReq),
+            "smbUnits": .decimal(row.smbToDeliver),
+            "rate": .decimal(row.rate),
+            "duration": .decimal(row.duration),
+            "scheduledBasal": .decimal(row.scheduledBasal),
+            "profileISF": (kept?.profileISF ?? note?.profileISF).map { .number($0) },
+            "maxSafeBasal": (kept?.maxSafeBasal ?? note?.maxSafeBasal).map { .number($0) },
+            "iobLimitReached": (kept?.iobLimitReached ?? note?.iobLimitReached).map { .bool($0) }
         ]
+        // A missing capture omits the key. Null is not sent. The stored
+        // insulinSensitivity column is not a stand-in for profileISF.
+        if let value = kept?.minPredBG.map(HealthIngestJSON.number) ?? note?.determination?["minPredBG"] {
+            fields["minPredBG"] = value
+        }
+        if let value = kept?.minGuardBG.map(HealthIngestJSON.number) ?? note?.determination?["minGuardBG"] {
+            fields["minGuardBG"] = value
+        }
         let glucose = row.glucose?.doubleValue
         let eventual = row.eventualBG?.doubleValue
         // Version 7 put these stored columns at the top level: glucose, eventual

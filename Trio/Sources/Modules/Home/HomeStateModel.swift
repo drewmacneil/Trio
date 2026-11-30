@@ -47,6 +47,7 @@ extension Home {
         @MainActor func cancelMealTimeReminder() {
             guard resolver != nil else { return }
             mealTimeReminderService.cancelPendingReminders()
+            HealthIngestMealReminder.noteCancelled(reason: HealthIngestMealReminder.cancelUserStopped, at: Date())
         }
 
         private let timer = DispatchTimer(timeInterval: 30)

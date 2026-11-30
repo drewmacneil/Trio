@@ -199,8 +199,7 @@ extension PluginSource: CGMManagerDelegate {
                     kind: HealthIngestCGM.kind(
                         type: event.type.rawValue,
                         errorCode: event.error?.code,
-                        fatal: event.error?.isFatal ?? false,
-                        failureMessage: event.failureMessage
+                        fatal: event.error?.isFatal ?? false
                     ),
                     message: message
                 )

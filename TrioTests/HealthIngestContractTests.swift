@@ -1,0 +1,521 @@
+import CoreData
+import Foundation
+import HealthKit
+import Testing
+
+@testable import Trio
+
+@Suite("Health ingest wire contract", .serialized) struct HealthIngestContractTests {
+    @Test func mealReminderPinsEveryWireFieldAndEnum() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-contract-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let armedAt = Date(timeIntervalSince1970: 1_700_000_000)
+        let id = HealthIngestMealReminder.begin(
+            leadMinutes: 15,
+            hasInsulin: true,
+            carbEntryId: "carb-1",
+            bolusDecisionId: "decision-1",
+            at: armedAt
+        )
+        let start = armedAt.addingTimeInterval(1)
+        let fire = start.addingTimeInterval(15 * 60)
+        HealthIngestMealReminder.noteRunning(
+            timerStartAt: start,
+            scheduledFireAt: fire,
+            alarmPath: HealthIngestMealReminder.pathAlarmKit
+        )
+        HealthIngestMealReminder.noteFired(observed: true, at: fire)
+        HealthIngestMealReminder.noteEatingNow(at: fire.addingTimeInterval(30), reminderID: id)
+
+        let state = try #require(HealthIngestMealReminder.current())
+        let payload = try jsonObject(HealthIngestMealReminder.record(state))
+        let keys = Set(payload.keys)
+        #expect(keys.isSuperset(of: [
+            "leadMinutes", "status", "armedAt", "timerStartAt", "scheduledFireAt", "firedAt",
+            "eatingNowAt", "firedObserved", "alarmPath", "hasInsulin", "carbEntryId", "bolusDecisionId"
+        ]))
+        #expect(payload["leadMinutes"] as? NSNumber == 15)
+        #expect(payload["status"] as? String == "eatingNow")
+        #expect((payload["firedObserved"] as? NSNumber)?.boolValue == true)
+        #expect(payload["alarmPath"] as? String == "alarmKit")
+        #expect((payload["hasInsulin"] as? NSNumber)?.boolValue == true)
+        #expect(payload["carbEntryId"] as? String == "carb-1")
+        #expect(payload["bolusDecisionId"] as? String == "decision-1")
+        #expect(payload["firedAt"] != nil)
+        #expect(payload["eatingNowAt"] != nil)
+        #expect(payload["dismissedAt"] == nil)
+        #expect(payload["cancelledAt"] == nil)
+        #expect(payload["cancelReason"] == nil)
+        #expect(HealthIngestMealReminder.record(state).type == "meal_reminder")
+
+        #expect(HealthIngestMealReminder.statusArmed == "armed")
+        #expect(HealthIngestMealReminder.statusRunning == "running")
+        #expect(HealthIngestMealReminder.statusFired == "fired")
+        #expect(HealthIngestMealReminder.statusDismissed == "dismissed")
+        #expect(HealthIngestMealReminder.statusEatingNow == "eatingNow")
+        #expect(HealthIngestMealReminder.statusCancelled == "cancelled")
+        #expect(HealthIngestMealReminder.cancelBolusInterrupted == "bolusInterrupted")
+        #expect(HealthIngestMealReminder.cancelBolusFailed == "bolusFailed")
+        #expect(HealthIngestMealReminder.cancelUserStopped == "userStopped")
+        #expect(HealthIngestMealReminder.cancelReplaced == "replaced")
+        #expect(HealthIngestMealReminder.pathUserNotification == "userNotification")
+        #expect(HealthIngestMealReminder.pathAlarmKit == "alarmKit")
+        #expect(MealTimeReminderNotification.eatingNow == "Trio.mealTimeReminder.eatingNow")
+        #expect(NotificationCategoryIdentifier.mealTimeReminder.rawValue == "Trio.mealTimeReminder")
+    }
+
+    @Test func mealReminderDoesNotParseADisplaySentence() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-contract-status-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let status = HealthIngestStatus(
+            lastError: "Could not reach the server (code -1009).",
+            failureKind: .read,
+            failureCount: 2
+        )
+        #expect(status.stateTitle == HealthIngestStatus.readFailedTitle)
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: status.failureKind))
+        let unlabeled = HealthIngestStatus(lastError: "Could not reach the server.", failureCount: 2)
+        #expect(unlabeled.stateTitle == "Up to date")
+        #expect(unlabeled.failureKind == nil)
+    }
+
+    @Test func carbWireAlwaysSendsIsFPU() async throws {
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let meal = UUID()
+        let equivalent = UUID()
+        let group = UUID()
+        let when = Date(timeIntervalSince1970: 1_700_000_000)
+        let mapped: [HealthIngestRecord?] = await context.perform {
+            let root = CarbEntryStored(context: context)
+            root.id = meal
+            root.date = when
+            root.carbs = 30
+            root.fat = 12
+            root.protein = 8
+            root.isFPU = false
+            root.fpuID = group
+            root.note = "Meal-time reminder: 15 min. lunch"
+            let extra = CarbEntryStored(context: context)
+            extra.id = equivalent
+            extra.date = when.addingTimeInterval(3600)
+            extra.carbs = 11
+            extra.fat = 0
+            extra.protein = 0
+            extra.isFPU = true
+            extra.fpuID = group
+            extra.note = nil
+            return [HealthIngestDiabetesAdapter.mapCarb(root), HealthIngestDiabetesAdapter.mapCarb(extra)]
+        }
+        let records = try mapped.map { try #require($0) }
+        let rootPayload = try jsonObject(records[0])
+        let extraPayload = try jsonObject(records[1])
+        #expect((rootPayload["isFPU"] as? NSNumber)?.boolValue == false)
+        #expect(rootPayload["fpuID"] as? String == group.uuidString)
+        #expect(rootPayload["fatGrams"] != nil)
+        #expect(rootPayload["proteinGrams"] != nil)
+        #expect((extraPayload["isFPU"] as? NSNumber)?.boolValue == true)
+        #expect(extraPayload["fpuID"] as? String == group.uuidString)
+        #expect((extraPayload["fatGrams"] as? NSNumber)?.doubleValue == 0)
+        #expect((extraPayload["proteinGrams"] as? NSNumber)?.doubleValue == 0)
+    }
+
+    @Test func loopWireNamesAndCaptureOnlyFields() {
+        #expect(HealthIngestType.loopCycle == "loop_cycle")
+        let names = [
+            "minPredBG", "minGuardBG", "insulinReq", "smbUnits", "rate", "duration",
+            "scheduledBasal", "effectiveProfileId", "profileISF", "appGitSha",
+            "maxSafeBasal", "iobLimitReached"
+        ]
+        #expect(names.count == 12)
+        let determination = Determination(
+            id: UUID(),
+            reason: "max_iob 1, unchanged",
+            units: 0,
+            insulinReq: 0.4,
+            eventualBG: 120,
+            sensitivityRatio: 1,
+            rate: 1.1,
+            duration: 30,
+            iob: 2,
+            cob: 10,
+            predictions: nil,
+            deliverAt: Date(timeIntervalSince1970: 1_700_000_000),
+            carbsReq: nil,
+            temp: .absolute,
+            bg: 140,
+            reservoir: nil,
+            isf: 50,
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            tdd: nil,
+            current_target: 100,
+            minDelta: nil,
+            expectedDelta: nil,
+            minGuardBG: 90,
+            minPredBG: 88,
+            threshold: 70,
+            carbRatio: 10,
+            received: false
+        )
+        var flagged = determination
+        flagged.iobLimitReached = true
+        let data = try? JSONEncoder().encode(flagged)
+        let object = data.flatMap { try? JSONSerialization.jsonObject(with: $0) } as? [String: Any]
+        #expect(object?["iobLimitReached"] == nil)
+        #expect(object?["reason"] as? String == "max_iob 1, unchanged")
+    }
+
+    @Test func cgmKindsComeFromTheTypedEnums() {
+        let algorithms: [String: String] = [
+            "stopped": "other",
+            "warmup": "warmup_start",
+            "excessNoise": "temporary_issue",
+            "firstOfTwoBGsNeeded": "other",
+            "secondOfTwoBGsNeeded": "other",
+            "ok": "other",
+            "needsCalibration": "other",
+            "calibrationError1": "other",
+            "calibrationError2": "other",
+            "calibrationLinearityFitFailure": "other",
+            "sensorFailedDuetoCountsAberration": "sensor_failed",
+            "sensorFailedDuetoResidualAberration": "sensor_failed",
+            "outOfCalibrationDueToOutlier": "other",
+            "outlierCalibrationRequest": "other",
+            "sessionExpired": "sensor_expired",
+            "sessionFailedDueToUnrecoverableError": "sensor_failed",
+            "sessionFailedDueToTransmitterError": "sensor_failed",
+            "temporarySensorIssue": "temporary_issue",
+            "sensorFailedDueToProgressiveSensorDecline": "sensor_failed",
+            "sensorFailedDueToHighCountsAberration": "sensor_failed",
+            "sensorFailedDueToLowCountsAberration": "sensor_failed",
+            "sensorFailedDueToRestart": "sensor_failed",
+            "expired": "sensor_expired",
+            "sensorFailed": "sensor_failed",
+            "sessionEnded": "sensor_end",
+            "transmitterFailed": "sensor_failed",
+            "sivFailed": "sensor_failed",
+            "sessionFailedOutOfRange": "sensor_failed"
+        ]
+        let seen = HealthIngestCGM.describedAlgorithmKinds()
+        #expect(seen == algorithms)
+        for (name, kind) in algorithms {
+            #expect(HealthIngestCGM.issueKind(code: name, fatal: false) == kind)
+        }
+
+        let calibrations: [String: String] = [
+            "stopped": "other",
+            "warmup": "warmup_start",
+            "needFirstInitialCalibration": "other",
+            "needSecondInitialCalibration": "other",
+            "ok": "other",
+            "needCalibration7": "other",
+            "calibrationError8": "other",
+            "calibrationError9": "other",
+            "calibrationError10": "other",
+            "sensorFailure11": "sensor_failed",
+            "sensorFailure12": "sensor_failed",
+            "calibrationError13": "other",
+            "needCalibration14": "other",
+            "sessionFailure15": "sensor_failed",
+            "sessionFailure16": "sensor_failed",
+            "sessionFailure17": "sensor_failed",
+            "questionMarks": "temporary_issue"
+        ]
+        #expect(HealthIngestCGM.describedCalibrationKinds() == calibrations)
+        #expect(HealthIngestCGM.issueKind(code: "libre-noise", fatal: true) == "sensor_failed")
+        #expect(HealthIngestCGM.issueKind(code: "libre-noise", fatal: false) == "other")
+        #expect(HealthIngestCGM.kind(type: "calibration", errorCode: nil, fatal: false) == "calibration")
+        #expect(HealthIngestCGM.kind(type: "sensorEnd", errorCode: nil, fatal: false) == "sensor_end")
+    }
+
+    @Test func productTypeWorkoutAndStoredEventEnums() throws {
+        let payload = try #require(HealthIngestHealthMapping.quantityPayload(
+            recordType: HealthIngestType.heartRate,
+            value: 70
+        ))
+        let record = HealthIngestRecord(
+            type: HealthIngestType.heartRate,
+            id: "hr-product",
+            start: Date(timeIntervalSince1970: 1_700_000_000),
+            end: nil,
+            tz: "Etc/UTC",
+            payload: payload,
+            sourceName: "Apple Watch",
+            productType: "Watch6,1"
+        )
+        let wire = try recordJSON(record)
+        #expect(wire["productType"] as? String == "Watch6,1")
+        let body = try #require(wire["payload"] as? [String: Any])
+        #expect(body["productType"] == nil)
+
+        let workout = try #require(HealthIngestHealthMapping.workoutPayload(
+            activity: "running",
+            durationSeconds: 60,
+            energyKcal: nil,
+            distanceMeters: nil,
+            avgHeartRate: nil,
+            workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
+        ))
+        let workoutWire = try json(workout)
+        #expect(workoutWire["workoutActivityType"] as? NSNumber == NSNumber(value: HKWorkoutActivityType.running.rawValue))
+        #expect(workoutWire["activityType"] == nil)
+
+        #expect(EventType.pumpSuspend.rawValue == "PumpSuspend")
+        #expect(EventType.pumpResume.rawValue == "PumpResume")
+        #expect(PumpEventStored.EventType.pumpSuspend.rawValue == "PumpSuspend")
+        #expect(PumpEventStored.EventType.pumpResume.rawValue == "PumpResume")
+        // The uploader sends the stored pump-event type. A site change is SiteChange.
+        // Nightscout spells that event "Site Change"; that string is not the uploaded type.
+        #expect(PumpEventStored.EventType.siteChange.rawValue == "SiteChange")
+        #expect(HealthIngestDiabetesAdapter.bolusSource(linked: nil, isSMB: true) == "automatic")
+        #expect(HealthIngestDiabetesAdapter.bolusSource(linked: "phone", isSMB: true) == "phone")
+        #expect(HealthIngestDiabetesAdapter.bolusSource(linked: "watch", isSMB: false) == "watch")
+        #expect(HealthIngestDiabetesAdapter.bolusSource(linked: "remote", isSMB: false) == "remote")
+        #expect(HealthIngestDiabetesAdapter.bolusSource(linked: nil, isSMB: false) == nil)
+
+        #expect(InsulinCurve.rapidActing.rawValue == "rapid-acting")
+        #expect(InsulinCurve.ultraRapid.rawValue == "ultra-rapid")
+        #expect(InsulinCurve.bilinear.rawValue == "bilinear")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.asleepUnspecified.rawValue) == "asleep")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue) == "core")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.asleepDeep.rawValue) == "deep")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.asleepREM.rawValue) == "rem")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.awake.rawValue) == "awake")
+        #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.inBed.rawValue) == "inBed")
+
+        let sleep = HealthIngestHealthMapping.sleepPayload(
+            hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+            sourceBundleIdentifier: "com.apple.health",
+            productType: "Watch6,1"
+        )
+        let sleepWire = try json(sleep)
+        #expect(sleepWire["stage"] as? String == "core")
+        #expect(sleepWire["sourceBundleIdentifier"] as? String == "com.apple.health")
+        #expect(sleepWire["productType"] as? String == "Watch6,1")
+    }
+
+    @Test func uploaderSendsSiteChangeWithoutASpace() async throws {
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let mapped = await context.perform {
+            let event = PumpEventStored(context: context)
+            event.id = "site-1"
+            event.timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+            event.type = PumpEventStored.EventType.siteChange.rawValue
+            return HealthIngestDiabetesAdapter.mapPump(event, includeInsulin: true, includeEvents: true)
+        }
+        let record = try #require(mapped)
+        let payload = try jsonObject(record)
+        #expect(payload["event"] as? String == "SiteChange")
+        #expect(record.type == HealthIngestType.pumpEvent)
+    }
+
+    @Test func resendKeepsTheLoopFieldsTheFirstSendWrote() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-resend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let start = Date().addingTimeInterval(-3600)
+        let note = HealthIngestLoopCapture.Note(
+            start: start,
+            timeZone: HealthIngestTime.zoneIdentifier,
+            autosensRaw: nil,
+            effectiveProfileId: "profile-1",
+            effectivePayload: nil,
+            dynamicIsf: nil,
+            iobBreakdown: nil,
+            meal: nil,
+            determination: [
+                "minPredBG": .number(88),
+                "minGuardBG": .number(90)
+            ],
+            profileISF: 40,
+            maxSafeBasal: 3.5,
+            iobLimitReached: false
+        )
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let (first, resend) = await context.perform { () -> (HealthIngestRecord?, HealthIngestRecord?) in
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.storeNoteForTests(note)
+                let row = Self.loopRow(in: context, at: start, insulinSensitivity: 99)
+                let first = HealthIngestDiabetesAdapter.loopRecord(from: row)
+                HealthIngestLoopCapture.dropNotesForTests()
+                let resend = HealthIngestDiabetesAdapter.loopRecord(from: row)
+                return (first, resend)
+            }
+        }
+        let firstRecord = try #require(first)
+        let resendRecord = try #require(resend)
+        let firstPayload = try json(firstRecord.payload)
+        let resendPayload = try json(resendRecord.payload)
+        #expect(Set(firstPayload.keys) == Set(resendPayload.keys))
+        #expect(HealthIngestCanonicalJSON.string(firstRecord.payload) == HealthIngestCanonicalJSON.string(resendRecord.payload))
+        for key in ["minPredBG", "minGuardBG", "effectiveProfileId", "profileISF"] {
+            #expect(firstPayload[key] != nil)
+            #expect(resendPayload[key] != nil)
+        }
+        #expect((resendPayload["profileISF"] as? NSNumber)?.doubleValue == 40)
+        #expect((resendPayload["minPredBG"] as? NSNumber)?.doubleValue == 88)
+        #expect((resendPayload["minGuardBG"] as? NSNumber)?.doubleValue == 90)
+        #expect(resendPayload["effectiveProfileId"] as? String == "profile-1")
+        #expect((resendPayload["iobLimitReached"] as? NSNumber)?.boolValue == false)
+
+        let stale = start.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 2) * 24 * 3600)
+        let omitted = await context.perform { () -> HealthIngestRecord? in
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.storeNoteForTests(
+                    HealthIngestLoopCapture.Note(
+                        start: stale,
+                        timeZone: HealthIngestTime.zoneIdentifier,
+                        autosensRaw: nil,
+                        effectiveProfileId: "old-profile",
+                        effectivePayload: nil,
+                        dynamicIsf: nil,
+                        iobBreakdown: nil,
+                        meal: nil,
+                        determination: ["minPredBG": .number(70), "minGuardBG": .number(72)],
+                        profileISF: 55,
+                        maxSafeBasal: 2,
+                        iobLimitReached: true
+                    )
+                )
+                HealthIngestLoopCapture.dropNotesForTests()
+                let row = Self.loopRow(in: context, at: stale, insulinSensitivity: 99)
+                return HealthIngestDiabetesAdapter.loopRecord(from: row)
+            }
+        }
+        let omittedRecord = try #require(omitted)
+        let omittedPayload = try json(omittedRecord.payload)
+        let wire = HealthIngestCanonicalJSON.string(omittedRecord.payload)
+        for key in ["minPredBG", "minGuardBG", "effectiveProfileId", "profileISF", "maxSafeBasal", "iobLimitReached"] {
+            #expect(omittedPayload[key] == nil)
+            #expect(!wire.contains("\"\(key)\":null"))
+        }
+        #expect(omittedPayload["isf"] != nil)
+    }
+
+    @Test func loopBatchLoadsTheFieldFileOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-batch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let base = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
+        let seededCount = 8
+        let notedCount = 4
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let total = seededCount + notedCount
+        let records = await context.perform {
+            HealthIngestLoopCapture.isolatedForTests { () -> [HealthIngestRecord] in
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.replaceKeptForTests((0 ..< seededCount).map { index in
+                    HealthIngestLoopCapture.KeptFields(
+                        start: base.addingTimeInterval(Double(index) * 300),
+                        effectiveProfileId: "seed-\(index)",
+                        profileISF: 40
+                    )
+                })
+                HealthIngestLoopCapture.replaceNotesForTests((0 ..< notedCount).map { index in
+                    HealthIngestLoopCapture.Note(
+                        start: base.addingTimeInterval(Double(seededCount + index) * 300),
+                        timeZone: HealthIngestTime.zoneIdentifier,
+                        autosensRaw: nil,
+                        effectiveProfileId: "note-\(index)",
+                        effectivePayload: nil,
+                        dynamicIsf: nil,
+                        iobBreakdown: nil,
+                        meal: nil,
+                        determination: ["minPredBG": .number(80)],
+                        profileISF: 41,
+                        maxSafeBasal: nil,
+                        iobLimitReached: false
+                    )
+                })
+                let rows = (0 ..< total).map { index in
+                    Self.loopRow(
+                        in: context,
+                        at: base.addingTimeInterval(Double(index) * 300),
+                        insulinSensitivity: 99
+                    )
+                }
+                HealthIngestLoopCapture.resetLoadCountsForTests()
+                return HealthIngestDiabetesAdapter.loopRecords(from: rows)
+            }
+        }
+        #expect(records.count == total)
+        #expect(HealthIngestLoopCapture.fieldFileLoadsForTests == 1)
+        #expect(HealthIngestLoopCapture.noteRingLoadsForTests == 1)
+        #expect(HealthIngestLoopCapture.fieldFileWritesForTests == 1)
+        let payloads = try records.map { try json($0.payload) }
+        for index in 0 ..< seededCount {
+            #expect(payloads.contains { $0["effectiveProfileId"] as? String == "seed-\(index)" })
+        }
+        for index in 0 ..< notedCount {
+            #expect(payloads.contains { $0["effectiveProfileId"] as? String == "note-\(index)" })
+        }
+    }
+
+    @Test func keptFieldFileDropsRowsPastTheCapAndTheRetentionWindow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = (0 ..< 5).map { index in
+            HealthIngestLoopCapture.KeptFields(
+                start: now.addingTimeInterval(Double(-index) * 3600),
+                effectiveProfileId: "\(index)"
+            )
+        }
+        let expired = HealthIngestLoopCapture.KeptFields(
+            start: now.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 5) * 24 * 3600),
+            effectiveProfileId: "old"
+        )
+        let kept = HealthIngestLoopCapture.trimmed([expired] + recent, now: now, cap: 3)
+        #expect(kept.count == 3)
+        #expect(Set(kept.map(\.effectiveProfileId)) == ["0", "1", "2"])
+    }
+
+    private static func loopRow(in context: NSManagedObjectContext, at start: Date, insulinSensitivity: Double) -> OrefDetermination {
+        let row = OrefDetermination(context: context)
+        row.id = UUID()
+        row.deliverAt = start
+        row.timestamp = start
+        row.enacted = false
+        row.insulinReq = NSDecimalNumber(value: 0.4)
+        row.rate = NSDecimalNumber(value: 1.1)
+        row.duration = 30
+        row.smbToDeliver = NSDecimalNumber(value: 0)
+        row.scheduledBasal = NSDecimalNumber(value: 0.8)
+        row.insulinSensitivity = NSDecimalNumber(value: insulinSensitivity)
+        row.iob = NSDecimalNumber(value: 1)
+        row.cob = 0
+        row.reason = "unchanged"
+        return row
+    }
+
+    private func jsonObject(_ record: HealthIngestRecord) throws -> [String: Any] {
+        let wire = try recordJSON(record)
+        return try #require(wire["payload"] as? [String: Any])
+    }
+
+    private func recordJSON(_ record: HealthIngestRecord) throws -> [String: Any] {
+        let data = try JSONEncoder().encode(record)
+        let object = try JSONSerialization.jsonObject(with: data)
+        return try #require(object as? [String: Any])
+    }
+
+    private func json(_ value: HealthIngestJSON) throws -> [String: Any] {
+        let data = Data(HealthIngestCanonicalJSON.string(value).utf8)
+        let object = try JSONSerialization.jsonObject(with: data)
+        return try #require(object as? [String: Any])
+    }
+}

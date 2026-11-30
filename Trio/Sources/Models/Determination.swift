@@ -36,6 +36,10 @@ struct Determination: JSON, Equatable {
     /// Remaining COB per 5 min forecast step; display-only,
     /// not part of CodingKeys so the serialized JSON is unchanged.
     var cobProjection: [Decimal]? = nil
+
+    /// Logging only. True when insulin was clamped because IOB was over max IOB.
+    /// Not part of `CodingKeys`, so Nightscout JSON is unchanged.
+    var iobLimitReached: Bool = false
 }
 
 struct Predictions: JSON, Equatable {

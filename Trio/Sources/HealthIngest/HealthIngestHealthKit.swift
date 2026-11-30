@@ -61,6 +61,14 @@ final class HealthIngestHealthKitReader {
     }
 
     /// The underlying error text, not a generic "could not backfill" line.
+    static func pausedFailure() -> HealthIngestFailure {
+        HealthIngestFailure(kind: .paused, message: HealthIngestStatus.pausedUntilUnlock)
+    }
+
+    static func readFailure(recordType: String, error: Error) -> HealthIngestFailure {
+        HealthIngestFailure(kind: .read, message: failureText(recordType: recordType, error: error))
+    }
+
     static func failureText(recordType: String, error: Error) -> String {
         if error is HealthKitQueryTimeout {
             return "\(recordType) timed out"
@@ -180,18 +188,18 @@ final class HealthIngestHealthKitReader {
         pageLimit: Int,
         maxPagesPerKind: Int,
         sink: PageSink
-    ) async -> [String] {
+    ) async -> [HealthIngestFailure] {
         guard HKHealthStore.isHealthDataAvailable() else { return [] }
         if await deviceCanReadProtectedData() == false {
-            return [HealthIngestStatus.pausedUntilUnlock]
+            return [Self.pausedFailure()]
         }
         loadIfNeeded()
-        var errors: [String] = []
+        var errors: [HealthIngestFailure] = []
         for kind in Self.readTypes() where preferences.isOn(kind.category) {
             if Task.isCancelled { break }
             let pageErrors = await anchoredPages(kind: kind, limit: pageLimit, maxPages: maxPagesPerKind, sink: sink)
             errors.append(contentsOf: pageErrors)
-            if pageErrors.contains(where: HealthIngestStatus.isPausedUntilUnlock) {
+            if pageErrors.contains(where: { $0.kind == .paused }) {
                 return errors
             }
         }
@@ -206,13 +214,13 @@ final class HealthIngestHealthKitReader {
         pageLimit: Int,
         maxPages: Int,
         sink: PageSink
-    ) async -> [String] {
+    ) async -> [HealthIngestFailure] {
         guard HKHealthStore.isHealthDataAvailable() else { return [] }
         if await deviceCanReadProtectedData() == false {
-            return [HealthIngestStatus.pausedUntilUnlock]
+            return [Self.pausedFailure()]
         }
         loadIfNeeded()
-        var errors: [String] = []
+        var errors: [HealthIngestFailure] = []
         var skipped: Set<String> = []
         var pages = 0
         while pages < maxPages, !Task.isCancelled {
@@ -223,9 +231,9 @@ final class HealthIngestHealthKitReader {
                 guard cursor(for: kind.recordType) != nil else { continue }
                 progressed = true
                 pages += 1
-                if let message = await backfillOnePage(kind: kind, limit: pageLimit, sink: sink) {
-                    errors.append(message)
-                    if HealthIngestStatus.isPausedUntilUnlock(message) {
+                if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: sink) {
+                    errors.append(failure)
+                    if failure.kind == .paused {
                         return errors
                     }
                     skipped.insert(kind.recordType)
@@ -236,7 +244,7 @@ final class HealthIngestHealthKitReader {
         return errors
     }
 
-    private func anchoredPages(kind: SampleKind, limit: Int, maxPages: Int, sink: PageSink) async -> [String] {
+    private func anchoredPages(kind: SampleKind, limit: Int, maxPages: Int, sink: PageSink) async -> [HealthIngestFailure] {
         var pages = 0
         while pages < maxPages, !Task.isCancelled {
             let existing = anchor(for: kind.recordType)
@@ -255,7 +263,7 @@ final class HealthIngestHealthKitReader {
                 // in that state must not be treated as "caught up", and a new anchor must
                 // not be saved: either one would skip the samples we could not read.
                 if await deviceCanReadProtectedData() == false {
-                    return [HealthIngestStatus.pausedUntilUnlock]
+                    return [Self.pausedFailure()]
                 }
                 let count = page.samples.count
                 let records = autoreleasepool { page.samples.compactMap { Self.map($0, kind: kind) } }
@@ -268,16 +276,16 @@ final class HealthIngestHealthKitReader {
                 if error is CancellationError || Task.isCancelled { return [] }
                 warning(.healthKit, "Health Ingest \(kind.recordType) query failed", error: error)
                 if HealthIngestProtectedData.isDatabaseInaccessible(error) {
-                    return [HealthIngestStatus.pausedUntilUnlock]
+                    return [Self.pausedFailure()]
                 }
-                return [Self.failureText(recordType: kind.recordType, error: error)]
+                return [Self.readFailure(recordType: kind.recordType, error: error)]
             }
         }
         return []
     }
 
     /// Returns an error message, or nil when the page was read (or the type had nothing left).
-    private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> String? {
+    private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> HealthIngestFailure? {
         guard let cursor = cursor(for: kind.recordType) else { return nil }
         let until = untilDate(for: kind.recordType)
         if let until, cursor >= until {
@@ -296,7 +304,7 @@ final class HealthIngestHealthKitReader {
             // Same rule as the anchored path: do not finish or advance this cursor unless
             // the page was actually readable. An empty result while locked used to clear it.
             if await deviceCanReadProtectedData() == false {
-                return HealthIngestStatus.pausedUntilUnlock
+                return Self.pausedFailure()
             }
             let kept = samples.filter { sample in
                 guard let until else { return true }
@@ -323,9 +331,9 @@ final class HealthIngestHealthKitReader {
             if error is CancellationError || Task.isCancelled { return nil }
             warning(.healthKit, "Health Ingest \(kind.recordType) backfill failed", error: error)
             if HealthIngestProtectedData.isDatabaseInaccessible(error) {
-                return HealthIngestStatus.pausedUntilUnlock
+                return Self.pausedFailure()
             }
-            return Self.failureText(recordType: kind.recordType, error: error)
+            return Self.readFailure(recordType: kind.recordType, error: error)
         }
     }
 
@@ -463,7 +471,8 @@ final class HealthIngestHealthKitReader {
             durationSeconds: workout.duration,
             energyKcal: energy,
             distanceMeters: distance,
-            avgHeartRate: heartRate
+            avgHeartRate: heartRate,
+            workoutActivityType: Int(workout.workoutActivityType.rawValue)
         ) else { return nil }
         return record(
             sample: workout,
@@ -509,7 +518,11 @@ final class HealthIngestHealthKitReader {
     }
 
     private static func mapSleep(_ sample: HKCategorySample) -> HealthIngestRecord? {
-        let payload = HealthIngestHealthMapping.sleepPayload(hkValue: sample.value)
+        let payload = HealthIngestHealthMapping.sleepPayload(
+            hkValue: sample.value,
+            sourceBundleIdentifier: sample.sourceRevision.source.bundleIdentifier,
+            productType: sample.sourceRevision.productType
+        )
         guard case .value(let end) = HealthIngestHealthMapping.sampleEnd(
             recordType: HealthIngestType.sleepStage,
             start: sample.startDate,
@@ -549,7 +562,8 @@ final class HealthIngestHealthKitReader {
             sourceBundleIdentifier: source.bundleIdentifier,
             deviceName: device?.name,
             deviceModel: device?.model,
-            deviceManufacturer: device?.manufacturer
+            deviceManufacturer: device?.manufacturer,
+            productType: sample.sourceRevision.productType
         )
     }
 
@@ -689,7 +703,8 @@ enum HealthIngestHealthMapping {
         durationSeconds: TimeInterval,
         energyKcal: Double?,
         distanceMeters: Double?,
-        avgHeartRate: Double?
+        avgHeartRate: Double?,
+        workoutActivityType: Int
     ) -> HealthIngestJSON? {
         let name = activity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
@@ -700,14 +715,23 @@ enum HealthIngestHealthMapping {
             "energyKcal": energyKcal.flatMap(HealthIngestPayload.finiteNumber),
             "distanceMeters": distanceMeters.flatMap(HealthIngestPayload.finiteNumber),
             "avgHeartRate": avgHeartRate.flatMap(HealthIngestPayload.finiteNumber),
+            "workoutActivityType": .number(Double(workoutActivityType)),
             "source": .string(source)
         ])
     }
 
-    static func sleepPayload(hkValue: Int) -> HealthIngestJSON {
+    /// `sourceBundleIdentifier` and `productType` are the typed HealthKit source.
+    /// A real sleep sample always has a bundle id. `productType` is sent when Apple set one.
+    static func sleepPayload(
+        hkValue: Int,
+        sourceBundleIdentifier: String? = nil,
+        productType: String? = nil
+    ) -> HealthIngestJSON {
         .object([
             "stage": .string(HealthIngestSleep.stage(hkValue: hkValue)),
-            "source": .string(source)
+            "source": .string(source),
+            "sourceBundleIdentifier": HealthIngestProvenance.accepted(sourceBundleIdentifier).map { .string($0) },
+            "productType": HealthIngestProvenance.accepted(productType).map { .string($0) }
         ])
     }
 

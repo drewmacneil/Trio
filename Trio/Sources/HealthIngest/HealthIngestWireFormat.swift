@@ -11,7 +11,9 @@ import zlib
 /// `status` is `accepted`, `duplicate`, or `rejected`. The upsert key is `(type, id)`.
 ///
 /// A HealthKit sample may add optional siblings of `payload`: `sourceName`,
-/// `sourceBundleIdentifier`, `deviceName`, `deviceModel`, `deviceManufacturer`.
+/// `sourceBundleIdentifier`, `deviceName`, `deviceModel`, `deviceManufacturer`,
+/// `productType`. `productType` is `HKSourceRevision.productType` (the Apple
+/// hardware identifier). It is not the user-editable device name.
 /// Each value is 1...256 UTF-16 code units (JavaScript string length) and has no
 /// Unicode control characters. An empty, too-long, or control-bearing value is
 /// omitted. Values are not trimmed or shortened. There is no device object when
@@ -77,12 +79,26 @@ enum HealthIngestWire {
     /// 9 rewinds that Core Data cursor again so stored glucose is sent with
     /// `source` in the payload. The source was already in the record id. It does
     /// not clear HealthKit cursors or anchors and does not start a HealthKit backfill.
+    /// 10 resets HealthKit cursors so samples are sent again with `productType`
+    /// and workouts with `workoutActivityType`. Sleep samples also send
+    /// `sourceBundleIdentifier` and, when Apple set one, `productType`. It also
+    /// rewinds Core Data so stored carbs send `isFPU` for both true and false,
+    /// and stored loop cycles send `smbUnits` from the stored row. A loop resend
+    /// uses the same `loopRecord` serializer as the first upload. `minPredBG`,
+    /// `minGuardBG`, `effectiveProfileId`, `profileISF`, `maxSafeBasal`, and
+    /// `iobLimitReached` are not columns on `OrefDetermination`. They are kept
+    /// in `loop-fields.json` for 90 days, which is the Core Data rewind. A resend
+    /// with no stored value omits that key. It does not send null, and it does
+    /// not copy `profileISF` from `insulinSensitivity`. `autosensRaw`,
+    /// `dynamicIsf`, `iobBreakdown`, and `meal` stay on the 40-note ring, so a
+    /// resend after that ring drops them omits those keys too. Meal reminder
+    /// rows are new and are not reread from Core Data.
     /// Each later version needs a step in `HealthIngestMappingUpgrade.steps`.
     /// A missing step resets the HealthKit backfill instead of skipping the resend.
     /// A longer history window is `HealthIngestHorizon`, not a new mapping version.
     /// The payload and this version stay put so an accepted row is not sent again
     /// just because the phone can now read further back.
-    static let mappingVersion = 9
+    static let mappingVersion = 10
 
     static func encodeEnvelope(_ envelope: HealthIngestEnvelope) throws -> Data {
         // CanonicalJSON matches the server's stableJson, so content-addressed
@@ -191,6 +207,7 @@ enum HealthIngestType {
     static let exerciseMinutes = "exercise_minutes"
     static let deletion = "deletion"
     static let cgmEvent = "cgm_event"
+    static let mealReminder = "meal_reminder"
     static let profileSwitch = "profile_switch"
     static let effectiveProfile = "effective_profile"
     static let loopStat = "loop_stat"
@@ -237,6 +254,7 @@ enum HealthIngestType {
         case exerciseMinutes: return "Exercise minutes"
         case deletion: return "Deletion"
         case cgmEvent: return "CGM event"
+        case mealReminder: return "Meal reminder"
         case profileSwitch: return "Profile switch"
         case effectiveProfile: return "Effective profile"
         case loopStat: return "Loop stat"
@@ -254,6 +272,7 @@ enum HealthIngestType {
         carbs,
         cgmEvent,
         deletion,
+        mealReminder,
         effectiveProfile,
         exerciseMinutes,
         glucose,
@@ -395,6 +414,8 @@ struct HealthIngestRecord: Codable, Equatable {
     var deviceModel: String? = nil
     /// HealthKit `HKDevice.manufacturer`.
     var deviceManufacturer: String? = nil
+    /// HealthKit `HKSourceRevision.productType`. Apple's hardware identifier, not the device name.
+    var productType: String? = nil
 
     func asJSON() -> HealthIngestJSON {
         var fields: [String: HealthIngestJSON?] = [
@@ -437,6 +458,7 @@ struct HealthIngestRecord: Codable, Equatable {
         try container.encodeIfPresent(provenance["deviceName"], forKey: .deviceName)
         try container.encodeIfPresent(provenance["deviceModel"], forKey: .deviceModel)
         try container.encodeIfPresent(provenance["deviceManufacturer"], forKey: .deviceManufacturer)
+        try container.encodeIfPresent(provenance["productType"], forKey: .productType)
     }
 
     func provenanceWireUTF8Count() -> Int {
@@ -449,7 +471,8 @@ struct HealthIngestRecord: Codable, Equatable {
             sourceBundleIdentifier: sourceBundleIdentifier,
             deviceName: deviceName,
             deviceModel: deviceModel,
-            deviceManufacturer: deviceManufacturer
+            deviceManufacturer: deviceManufacturer,
+            productType: productType
         )
     }
 
@@ -465,6 +488,7 @@ struct HealthIngestRecord: Codable, Equatable {
         case deviceName
         case deviceModel
         case deviceManufacturer
+        case productType
     }
 }
 
@@ -486,7 +510,8 @@ enum HealthIngestProvenance {
         sourceBundleIdentifier: String?,
         deviceName: String?,
         deviceModel: String?,
-        deviceManufacturer: String?
+        deviceManufacturer: String?,
+        productType: String? = nil
     ) -> [String: String] {
         var fields: [String: String] = [:]
         if let value = accepted(sourceName) { fields["sourceName"] = value }
@@ -494,6 +519,7 @@ enum HealthIngestProvenance {
         if let value = accepted(deviceName) { fields["deviceName"] = value }
         if let value = accepted(deviceModel) { fields["deviceModel"] = value }
         if let value = accepted(deviceManufacturer) { fields["deviceManufacturer"] = value }
+        if let value = accepted(productType) { fields["productType"] = value }
         return fields
     }
 }

@@ -1,4 +1,6 @@
+import CGMBLEKit
 import Foundation
+import G7SensorKit
 import LocalAuthentication
 
 /// Bolus decisions, bolus failures, and CGM events waiting to upload, plus the
@@ -104,6 +106,8 @@ enum HealthIngestTherapy {
         sensorWasWarmup = false
         pendingClaims = []
         HealthIngestLiveCGM.discardCachedStore()
+        HealthIngestMealReminder.resetForTests()
+        HealthIngestLoopCapture.useTestDirectory(url)
         beforeDiskRead = nil
         afterLoad = nil
         lock.unlock()
@@ -556,6 +560,7 @@ enum HealthIngestTherapy {
         trimCarbStampsLocked()
         lock.unlock()
         scheduleFlushCarbs()
+        HealthIngestMealReminder.noteCarbReplaced(previousID: previousID, newID: newID)
     }
 
     static func carbTimes(id: String) -> (enteredAt: Date?, editedAt: Date?) {
@@ -791,6 +796,8 @@ enum HealthIngestTherapy {
                 send = preferences.isOn(.glucose)
             case HealthIngestType.bolusDecision, HealthIngestType.bolusFailure:
                 send = preferences.isOn(.insulin)
+            case HealthIngestType.mealReminder:
+                send = preferences.isOn(.carbs) || preferences.isOn(.insulin)
             default:
                 send = true
             }
@@ -826,6 +833,10 @@ enum HealthIngestTherapy {
     }
 
     // MARK: - Storage
+
+    static func storeRecord(_ record: HealthIngestRecord) {
+        enqueue(record)
+    }
 
     private static func enqueue(_ record: HealthIngestRecord) {
         startLoadIfNeeded()
@@ -1069,14 +1080,15 @@ enum HealthIngestTherapy {
 
 enum HealthIngestCGM {
     /// `nil` for transmitter start and end: those events exist to carry a hardware id, which is not sent.
-    static func kind(type: String, errorCode: String?, fatal: Bool, failureMessage: String?) -> String? {
+    /// Sensor end without a typed failure state is `sensor_end`. The failure message is not read.
+    static func kind(type: String, errorCode: String?, fatal: Bool) -> String? {
         switch type {
         case "sensorStart":
             return "sensor_start"
         case "calibration":
             return "calibration"
         case "sensorEnd":
-            return endKind(text: failureMessage)
+            return "sensor_end"
         case "sensorIssue":
             return issueKind(code: errorCode, fatal: fatal)
         case "transmitterStart", "transmitterEnd":
@@ -1086,20 +1098,116 @@ enum HealthIngestCGM {
         }
     }
 
+    /// Exact `String(describing:)` of a G7 `AlgorithmState.State` or a LoopKit `CalibrationState.State`.
+    /// A code that is neither, including a wrapped description such as `known(sensorFailed)`, is not parsed.
+    /// Libre and Eversense codes are not those enums: a typed fatal flag is `sensor_failed`, and anything else is `other`.
     static func issueKind(code: String?, fatal: Bool) -> String {
-        let code = (code ?? "").lowercased()
-        if code.contains("warmup") { return "warmup_start" }
-        if code.contains("signal") { return "signal_loss" }
-        if code.contains("temporary") || code.contains("excessnoise") { return "temporary_issue" }
-        if code.contains("expir") || code.contains("sessionended") { return "sensor_expired" }
-        if fatal || code.contains("fail") { return "sensor_failed" }
+        if let state = algorithmState(named: code) {
+            return kind(algorithm: state)
+        }
+        if let state = calibrationState(named: code) {
+            return kind(calibration: state)
+        }
+        if fatal { return "sensor_failed" }
         return "other"
     }
 
-    static func endKind(text: String?) -> String {
-        let text = (text ?? "").lowercased()
-        if text.contains("fail") { return "sensor_failed" }
-        if text.contains("expir") { return "sensor_expired" }
-        return "other"
+    static func kind(algorithm state: AlgorithmState.State) -> String {
+        switch state {
+        case .warmup:
+            return "warmup_start"
+        case .excessNoise, .temporarySensorIssue:
+            return "temporary_issue"
+        case .sessionExpired, .expired:
+            return "sensor_expired"
+        case .sessionEnded:
+            return "sensor_end"
+        case .sensorFailed,
+             .sensorFailedDuetoCountsAberration,
+             .sensorFailedDuetoResidualAberration,
+             .sensorFailedDueToProgressiveSensorDecline,
+             .sensorFailedDueToHighCountsAberration,
+             .sensorFailedDueToLowCountsAberration,
+             .sensorFailedDueToRestart,
+             .sessionFailedDueToUnrecoverableError,
+             .sessionFailedDueToTransmitterError,
+             .sessionFailedOutOfRange,
+             .transmitterFailed,
+             .sivFailed:
+            return "sensor_failed"
+        case .stopped,
+             .firstOfTwoBGsNeeded,
+             .secondOfTwoBGsNeeded,
+             .ok,
+             .needsCalibration,
+             .calibrationError1,
+             .calibrationError2,
+             .calibrationLinearityFitFailure,
+             .outOfCalibrationDueToOutlier,
+             .outlierCalibrationRequest:
+            return "other"
+        }
+    }
+
+    static func kind(calibration state: CalibrationState.State) -> String {
+        switch state {
+        case .warmup:
+            return "warmup_start"
+        case .questionMarks:
+            return "temporary_issue"
+        case .sensorFailure11,
+             .sensorFailure12,
+             .sessionFailure15,
+             .sessionFailure16,
+             .sessionFailure17:
+            return "sensor_failed"
+        case .stopped,
+             .needFirstInitialCalibration,
+             .needSecondInitialCalibration,
+             .ok,
+             .needCalibration7,
+             .calibrationError8,
+             .calibrationError9,
+             .calibrationError10,
+             .calibrationError13,
+             .needCalibration14:
+            return "other"
+        }
+    }
+
+    static func describedAlgorithmKinds() -> [String: String] {
+        var kinds: [String: String] = [:]
+        for raw in UInt8.min ... UInt8.max {
+            guard let state = AlgorithmState.State(rawValue: raw) else { continue }
+            kinds[String(describing: state)] = kind(algorithm: state)
+        }
+        return kinds
+    }
+
+    static func describedCalibrationKinds() -> [String: String] {
+        var kinds: [String: String] = [:]
+        for raw in UInt8.min ... UInt8.max {
+            guard let state = CalibrationState.State(rawValue: raw) else { continue }
+            kinds[String(describing: state)] = kind(calibration: state)
+        }
+        return kinds
+    }
+
+    static func algorithmState(named code: String?) -> AlgorithmState.State? {
+        guard let code, !code.isEmpty else { return nil }
+        for raw in UInt8.min ... UInt8.max {
+            guard let state = AlgorithmState.State(rawValue: raw) else { continue }
+            if String(describing: state) == code { return state }
+        }
+        return nil
+    }
+
+    static func calibrationState(named code: String?) -> CalibrationState.State? {
+        guard let code, !code.isEmpty else { return nil }
+        for raw in UInt8.min ... UInt8.max {
+            guard let state = CalibrationState.State(rawValue: raw) else { continue }
+            if String(describing: state) == code { return state }
+        }
+        return nil
     }
 }

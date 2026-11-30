@@ -315,6 +315,7 @@ extension Treatments {
 
         func cancelBolus() {
             Task {
+                HealthIngestMealReminder.noteBolusInterrupted()
                 await apsManager.cancelBolus(nil)
                 try? await apsManager.determineBasalSync()
                 // The reminder was scheduled for the full requested amount; an interrupted bolus
@@ -557,8 +558,22 @@ extension Treatments {
 
                 let leadTime = TimeInterval(Double(mealTimeReminderMinutes) * 60)
 
+                var savedMeal = false
                 if isCarbsPresent || isFatPresent || isProteinPresent {
                     await saveMeal(reminderArmed: reminderArmed)
+                    savedMeal = await MainActor.run { self.mealSavedForDecision }
+                }
+
+                if reminderArmed {
+                    let carbID = savedMeal ? await MainActor.run { self.id_ } : nil
+                    let decisionID = await MainActor.run { self.shownBolus?.decisionId.uuidString }
+                    HealthIngestMealReminder.begin(
+                        leadMinutes: NSDecimalNumber(decimal: mealTimeReminderMinutes).intValue,
+                        hasInsulin: isInsulinGiven,
+                        carbEntryId: carbID,
+                        bolusDecisionId: decisionID,
+                        at: Date()
+                    )
                 }
 
                 if isInsulinGiven {
@@ -567,22 +582,16 @@ extension Treatments {
                     // Only once the bolus command was accepted does anything get scheduled: an
                     // alarm after a failed bolus would tell the user to eat uncovered carbs.
                     if delivered, reminderArmed {
-                        await mealTimeReminderService.scheduleEatReminder(
-                            after: leadTime,
-                            carbs: carbs,
-                            bolusAmount: amount
-                        )
+                        await scheduleArmedReminder(after: leadTime, bolusAmount: amount)
+                    } else if reminderArmed {
+                        HealthIngestMealReminder.noteBolusNotDelivered()
                     }
                 } else {
                     abandonBolusRecommendation()
                     // No insulin: with the reminder set this is a standalone timer over the
                     // entered meal (or no meal at all), so start it right away.
                     if reminderArmed {
-                        await mealTimeReminderService.scheduleEatReminder(
-                            after: leadTime,
-                            carbs: carbs,
-                            bolusAmount: 0
-                        )
+                        await scheduleArmedReminder(after: leadTime, bolusAmount: 0)
                     }
                     hideModal()
                     return
@@ -606,6 +615,23 @@ extension Treatments {
         }
 
         // MARK: - Insulin
+
+        /// Schedules the alarm the person already armed and records when that timer started.
+        /// An external dose does not go through `enactBolus`; its timer starts when the dose is logged.
+        private func scheduleArmedReminder(after leadTime: TimeInterval, bolusAmount: Decimal) async {
+            let reminderID = HealthIngestMealReminder.current()?.id
+            guard let schedule = await mealTimeReminderService.scheduleEatReminder(
+                after: leadTime,
+                carbs: carbs,
+                bolusAmount: bolusAmount,
+                reminderID: reminderID
+            ) else { return }
+            HealthIngestMealReminder.noteRunning(
+                timerStartAt: schedule.timerStartAt,
+                scheduledFireAt: schedule.scheduledFireAt,
+                alarmPath: schedule.alarmPath
+            )
+        }
 
         /// - Returns: `true` if the insulin was delivered (pump) or logged (external).
         private func handleInsulin(isExternal: Bool) async -> Bool {

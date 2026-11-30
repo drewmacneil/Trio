@@ -293,10 +293,12 @@ import Testing
                 durationSeconds: 1800,
                 energyKcal: 120,
                 distanceMeters: 4000,
-                avgHeartRate: 140
+                avgHeartRate: 140,
+                workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
             )
         )
         #expect(keys(workout).contains("activity"))
+        #expect(keys(workout).contains("workoutActivityType"))
         #expect(keys(workout).contains("energyKcal"))
         #expect(keys(workout).contains("avgHeartRate"))
         #expect(!keys(workout).contains("activityType"))
@@ -308,7 +310,8 @@ import Testing
                 durationSeconds: 60,
                 energyKcal: nil,
                 distanceMeters: nil,
-                avgHeartRate: nil
+                avgHeartRate: nil,
+                workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
             ) == nil
         )
 
@@ -405,15 +408,20 @@ import Testing
                     durationSeconds: 1800,
                     energyKcal: 120,
                     distanceMeters: 4000,
-                    avgHeartRate: 140
+                    avgHeartRate: 140,
+                    workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
                 )),
-                ["activity", "durationSeconds", "energyKcal", "distanceMeters", "avgHeartRate", "source"],
+                ["activity", "durationSeconds", "energyKcal", "distanceMeters", "avgHeartRate", "workoutActivityType", "source"],
                 ["activityType", "energyKilocalories", "averageHeartRateBpm", "kilocalories"]
             ),
             (
                 HealthIngestType.sleepStage,
-                HealthIngestHealthMapping.sleepPayload(hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue),
-                ["stage", "source"],
+                HealthIngestHealthMapping.sleepPayload(
+                    hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+                    sourceBundleIdentifier: "com.apple.health",
+                    productType: "Watch6,1"
+                ),
+                ["stage", "source", "sourceBundleIdentifier", "productType"],
                 ["sleepStage", "value"]
             )
         ]
@@ -603,7 +611,7 @@ import Testing
         #expect(!limitsText.contains("fails"))
     }
 
-    @Test func mappingUpgradeFromSixRewindsCoreDataAndKeepsHealthKitCursors() async throws {
+    @Test func mappingUpgradeFromSixToTenResetsHealthKit() async throws {
         let disk = try makeDisk()
         let cursor = Date(timeIntervalSince1970: 1_700_000_000)
         let anchor = Data([1, 2, 3, 4])
@@ -614,19 +622,19 @@ import Testing
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
         await uploader.applyMappingUpgradeIfNeeded()
 
+        // Steps 7–9 rewind Core Data only. Version 10 also resets HealthKit, so the
+        // union from 6 clears cursors and starts a backfill instead of a rewrite.
         #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
-        #expect(disk.loadCursors()["heart_rate"] == cursor)
-        #expect(disk.loadAnchors()["heart_rate"] == anchor)
-        let resume = try #require(disk.loadHistoricalResume())
-        let age = Date().timeIntervalSince(resume)
-        #expect(age > 89 * 24 * 3600)
-        #expect(age < 91 * 24 * 3600)
-        #expect(disk.loadBackfillProgress()?.active != true)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadAnchors().isEmpty)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadBackfillProgress()?.active == true)
+        #expect(disk.loadBackfillProgress()?.days == 90)
         let snapshot = uploader.currentSnapshot()
-        #expect(!snapshot.backfillRunning)
-        #expect(snapshot.backfill == nil)
-        expectRewindCard(snapshot)
-        #expect(snapshot.rewrite?.day == 1)
+        #expect(snapshot.backfillRunning)
+        #expect(snapshot.backfill?.days == 90)
+        #expect(snapshot.stateTitle == "Backfilling")
+        #expect(snapshot.rewrite == nil)
         #expect(
             HealthIngestMappingUpgrade.plan(storedVersion: 6, currentVersion: 7) ==
                 HealthIngestMappingUpgrade.Plan(resetHealthKit: false, rewindCoreDataDays: 90)
@@ -637,15 +645,16 @@ import Testing
         let disk = try makeDisk()
         let cursor = Date(timeIntervalSince1970: 1_700_000_000)
         let anchor = Data([1, 2, 3, 4])
-        disk.saveMappingVersion(6)
+        // Already on the current mapping. Version 10's upgrade resets HealthKit, so
+        // this pass is a Core Data rewrite that was already on disk.
+        disk.saveMappingVersion(HealthIngestWire.mappingVersion)
         disk.saveCursors(["heart_rate": cursor])
         disk.saveAnchors(["heart_rate": anchor])
+        let now = Date()
+        disk.saveHistoricalResume(now.addingTimeInterval(-90 * 24 * 3600))
 
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
-        await uploader.applyMappingUpgradeIfNeeded()
-        let upgradedAt = Date()
-        let now = upgradedAt.addingTimeInterval(30)
-        let live = makeRecord(id: "loop-live", type: HealthIngestType.loopCycle, start: upgradedAt.addingTimeInterval(10))
+        let live = makeRecord(id: "loop-live", type: HealthIngestType.loopCycle, start: now.addingTimeInterval(-10))
 
         let wider = HealthIngestDiabetesSchedule.liveSince(
             now: now,
@@ -684,11 +693,12 @@ import Testing
 
         #expect(seen.healthKitStarts.isEmpty)
         #expect(seen.reads.count == 2)
+        guard seen.reads.count == 2 else { return }
         #expect(seen.reads[0].role == .live)
         #expect(seen.reads[0].since <= live.start)
         #expect(seen.reads[0].until == nil)
         #expect(seen.reads[1].role == .historical)
-        #expect(seen.reads[1].since < upgradedAt.addingTimeInterval(-80 * 24 * 3600))
+        #expect(seen.reads[1].since < now.addingTimeInterval(-80 * 24 * 3600))
         #expect(seen.batches.first == ["loop-live"])
         #expect(seen.batches.dropFirst().allSatisfy { !$0.contains("loop-live") })
         #expect(disk.loadCursors()["heart_rate"] == cursor)
@@ -701,7 +711,7 @@ import Testing
         expectRewindCard(snapshot)
     }
 
-    @Test func coreDataRewindSurvivesAKillBeforeTheMappingVersionIsSaved() async throws {
+    @Test func versionTenUpgradeDoesNotUseTheCoreDataKillWindow() async throws {
         let disk = try makeDisk()
         let cursor = Date(timeIntervalSince1970: 1_700_000_000)
         let anchor = Data([9, 9, 9])
@@ -710,31 +720,26 @@ import Testing
         disk.saveAnchors(["heart_rate": anchor])
 
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        // That hook returns before the mapping version is saved, and only on a
+        // Core Data-only step. Version 10 resets HealthKit, so it does not apply.
         uploader.stopAfterPersistingCoreDataRewind = true
         await uploader.applyMappingUpgradeIfNeeded()
 
-        #expect(disk.loadMappingVersion() == 6)
-        let resume = try #require(disk.loadHistoricalResume())
-        let age = Date().timeIntervalSince(resume)
-        #expect(age > 89 * 24 * 3600)
-        #expect(age < 91 * 24 * 3600)
-        #expect(disk.loadCursors()["heart_rate"] == cursor)
-        #expect(disk.loadAnchors()["heart_rate"] == anchor)
-        #expect(disk.loadBackfillProgress()?.active != true)
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadAnchors().isEmpty)
+        #expect(disk.loadBackfillProgress()?.active == true)
+        #expect(uploader.currentSnapshot().backfillRunning)
 
         let restarted = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
         await restarted.applyMappingUpgradeIfNeeded()
 
         #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
-        let kept = try #require(disk.loadHistoricalResume())
-        #expect(abs(kept.timeIntervalSince(resume)) < 0.001)
-        #expect(disk.loadCursors()["heart_rate"] == cursor)
-        #expect(disk.loadAnchors()["heart_rate"] == anchor)
-        #expect(disk.loadBackfillProgress()?.active != true)
-        let snapshot = restarted.currentSnapshot()
-        #expect(!snapshot.backfillRunning)
-        #expect(snapshot.backfill == nil)
-        expectRewindCard(snapshot)
+        #expect(disk.loadHistoricalResume() == nil)
+        #expect(disk.loadCursors().isEmpty)
+        #expect(disk.loadAnchors().isEmpty)
+        #expect(disk.loadBackfillProgress()?.active == true)
     }
 
     @Test func coreDataRewindCompletesAndClears() async throws {
@@ -849,39 +854,44 @@ import Testing
             HealthIngestMappingUpgrade.plan(storedVersion: 8, currentVersion: 9) ==
                 HealthIngestMappingUpgrade.Plan(resetHealthKit: false, rewindCoreDataDays: 90)
         )
-        // Version 10 has no step. Crossing it is a full reset.
+        // 9 → 10 resends HealthKit with productType and rewinds Core Data.
         #expect(
-            HealthIngestMappingUpgrade.plan(storedVersion: 6, currentVersion: 10) ==
+            HealthIngestMappingUpgrade.plan(storedVersion: 9, currentVersion: 10) ==
+                HealthIngestMappingUpgrade.Plan(resetHealthKit: true, rewindCoreDataDays: 90)
+        )
+        // Version 11 has no step. Crossing it is a full reset.
+        #expect(
+            HealthIngestMappingUpgrade.plan(storedVersion: 6, currentVersion: 11) ==
                 HealthIngestMappingUpgrade.fullReset
         )
         #expect(
-            HealthIngestMappingUpgrade.plan(storedVersion: 9, currentVersion: 10) ==
+            HealthIngestMappingUpgrade.plan(storedVersion: 10, currentVersion: 11) ==
                 HealthIngestMappingUpgrade.fullReset
         )
     }
 
     @Test func mappingDowngradeLeavesCursorsAndStoredVersionAlone() async throws {
         let current = HealthIngestWire.mappingVersion
-        #expect(HealthIngestMappingUpgrade.plan(storedVersion: 10, currentVersion: current) == nil)
+        #expect(HealthIngestMappingUpgrade.plan(storedVersion: 11, currentVersion: current) == nil)
         #expect(HealthIngestMappingUpgrade.plan(storedVersion: current, currentVersion: current) == nil)
 
         let disk = try makeDisk()
         let cursor = Date(timeIntervalSince1970: 1_700_000_000)
         let anchor = Data([1, 2, 3, 4])
-        disk.saveMappingVersion(10)
+        disk.saveMappingVersion(11)
         disk.saveCursors(["heart_rate": cursor])
         disk.saveAnchors(["heart_rate": anchor])
 
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
         await uploader.applyMappingUpgradeIfNeeded()
 
-        #expect(disk.loadMappingVersion() == 10)
+        #expect(disk.loadMappingVersion() == 11)
         #expect(disk.loadCursors()["heart_rate"] == cursor)
         #expect(disk.loadAnchors()["heart_rate"] == anchor)
     }
 
     @Test func mappingVersionSixResendsHealthKitHistoryWithTheSameIds() async throws {
-        #expect(HealthIngestWire.mappingVersion == 9)
+        #expect(HealthIngestWire.mappingVersion == 10)
         let disk = try makeDisk()
         disk.saveMappingVersion(5)
         #expect(disk.loadMappingVersion() < HealthIngestWire.mappingVersion)
@@ -1277,7 +1287,7 @@ import Testing
         #expect(HealthIngestCanonicalJSON.clock(seconds: 9 * 3600 + 30 * 60) == "09:30")
         #expect(HealthIngestCanonicalJSON.clock(start: "9:05:00", seconds: 0) == "09:05")
         #expect(HealthIngestCanonicalJSON.clock(hour: 0) == "00:00")
-        #expect(HealthIngestWire.mappingVersion == 9)
+        #expect(HealthIngestWire.mappingVersion == 10)
         #expect(HealthIngestAck.acceptedRowCount([
             HealthIngestAck(type: "hrv", id: "1", status: .accepted),
             HealthIngestAck(type: "hrv", id: "2", status: .duplicate),
@@ -1753,13 +1763,14 @@ import Testing
             HealthIngestBackfillPhase.label(uploadsFailing: false, healthKitReadHappened: false)
                 == HealthIngestBackfillPhase.readingHealthSamples
         )
-        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: "Could not reach the server (code -1009)."))
-        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: "The server returned HTTP 500."))
-        #expect(HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.unreadableResponseError))
-        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.pausedUntilUnlock))
-        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: HealthIngestStatus.tokenRejectedError))
-        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: "workout timed out"))
-        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(lastError: nil))
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(kind: .unreachable))
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(kind: .http))
+        #expect(HealthIngestBackfillPhase.uploadsAreFailing(kind: .unreadableResponse))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: .paused))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: .tokenRejected))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: .read))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: nil))
+        #expect(!HealthIngestBackfillPhase.uploadsAreFailing(kind: .read))
 
         var preferences = HealthIngestPreferences.initial
         preferences.enabled = true
@@ -1771,7 +1782,7 @@ import Testing
 
         uploader.applyHealthReadResult(
             attempted: false,
-            messages: ["Could not reach the server (code -1009)."]
+            failures: [HealthIngestFailure(kind: .unreachable, message: "Could not reach the server (code -1009).")]
         )
         #expect(uploader.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.waitingForServer)
         #expect(uploader.currentSnapshot().stateTitle == "Backfilling")
@@ -1783,7 +1794,10 @@ import Testing
         pausedDisk.saveAnchors([HealthIngestType.heartRate: try archivedAnchor(7)])
         let paused = HealthIngestUploader(relaunchFrom: pausedDisk, preferences: preferences)
         paused.startRequestedHorizonBackfill()
-        paused.applyHealthReadResult(attempted: false, messages: [HealthIngestStatus.pausedUntilUnlock])
+        paused.applyHealthReadResult(
+            attempted: false,
+            failures: [HealthIngestFailure(kind: .paused, message: HealthIngestStatus.pausedUntilUnlock)]
+        )
         #expect(paused.currentSnapshot().backfill?.phase == HealthIngestBackfillPhase.readingHealthSamples)
         #expect(paused.currentSnapshot().lastError == HealthIngestStatus.pausedUntilUnlock)
     }
@@ -1996,24 +2010,16 @@ import Testing
         #expect(cgmPayload["kind"] as? String == "warmup_end")
         #expect(cgm.id.hasPrefix("cgm-event:"))
         #expect(!cgm.id.contains("serial"))
-        #expect(
-            HealthIngestCGM
-                .kind(type: "sensorIssue", errorCode: "warmup", fatal: false, failureMessage: nil) == "warmup_start"
-        )
-        #expect(
-            HealthIngestCGM
-                .kind(type: "sensorIssue", errorCode: "expired", fatal: false, failureMessage: nil) == "sensor_expired"
-        )
-        #expect(
-            HealthIngestCGM
-                .kind(type: "sensorIssue", errorCode: "sensorFailed", fatal: true, failureMessage: nil) == "sensor_failed"
-        )
-        #expect(HealthIngestCGM.kind(type: "sensorStart", errorCode: nil, fatal: false, failureMessage: nil) == "sensor_start")
-        #expect(HealthIngestCGM.kind(type: "calibration", errorCode: nil, fatal: false, failureMessage: nil) == "calibration")
-        #expect(HealthIngestCGM.kind(type: "transmitterStart", errorCode: nil, fatal: false, failureMessage: nil) == nil)
-        #expect(HealthIngestCGM.kind(type: "sensorEnd", errorCode: nil, fatal: false, failureMessage: nil) == "other")
+        #expect(HealthIngestCGM.kind(type: "sensorIssue", errorCode: "warmup", fatal: false) == "warmup_start")
+        #expect(HealthIngestCGM.kind(type: "sensorIssue", errorCode: "expired", fatal: false) == "sensor_expired")
+        #expect(HealthIngestCGM.kind(type: "sensorIssue", errorCode: "sensorFailed", fatal: true) == "sensor_failed")
+        #expect(HealthIngestCGM.kind(type: "sensorStart", errorCode: nil, fatal: false) == "sensor_start")
+        #expect(HealthIngestCGM.kind(type: "calibration", errorCode: nil, fatal: false) == "calibration")
+        #expect(HealthIngestCGM.kind(type: "transmitterStart", errorCode: nil, fatal: false) == nil)
+        #expect(HealthIngestCGM.kind(type: "sensorEnd", errorCode: nil, fatal: false) == "sensor_end")
         #expect(HealthIngestCGM.issueKind(code: "temporarySensorIssue", fatal: false) == "temporary_issue")
-        #expect(HealthIngestCGM.issueKind(code: "sessionEnded", fatal: false) == "sensor_expired")
+        #expect(HealthIngestCGM.issueKind(code: "sessionEnded", fatal: false) == "sensor_end")
+        #expect(HealthIngestCGM.issueKind(code: "known(sensorFailed)", fatal: false) == "other")
         #expect(HealthIngestCGM.issueKind(code: "sensorFailed", fatal: true) == "sensor_failed")
 
         let loop = HealthIngestTherapy.loopFields(
@@ -2303,6 +2309,7 @@ import Testing
             readingAt: reading,
             trendRateMgdlPerMin: -0.4,
             algorithmState: "warmup",
+            algorithmKind: "warmup_start",
             glucoseIsReliable: false,
             suspectedSessionEndAt: nil,
             calibration: nil,
@@ -2371,7 +2378,8 @@ import Testing
         HealthIngestLiveCGM.discardCachedStore()
         snapshot.suspectedSessionEndAt = reading.addingTimeInterval(600)
         #expect(HealthIngestLiveCGM.observe(snapshot).isEmpty)
-        #expect(HealthIngestLiveCGM.endReason(recorded: "replaced", failureMessage: "sensorFailed") == "failed")
+        #expect(HealthIngestLiveCGM.endReason(recorded: "replaced") == "replaced")
+        #expect(HealthIngestLiveCGM.endReason(recorded: "deleted") == "deleted")
     }
 
     @Test func backfillKeepsTheServerErrorWhileARewriteIsAlsoSet() {
@@ -2391,6 +2399,7 @@ import Testing
         )
         let running = HealthIngestStatus(
             lastError: "Could not reach the server (code -1009).",
+            failureKind: .unreachable,
             queueDepth: 3538,
             priorityDepth: 3538,
             failureCount: 1,
@@ -2405,7 +2414,7 @@ import Testing
         #expect(running.progressCard?.phase == "Reading Health samples")
         #expect(running.rowsSentLine == "\(12.formatted()) rows sent")
 
-        let idle = HealthIngestStatus(lastError: "Could not reach the server.", failureCount: 2)
+        let idle = HealthIngestStatus(lastError: "Could not reach the server.", failureKind: .unreachable, failureCount: 2)
         #expect(idle.stateTitle == HealthIngestStatus.cantReachTitle)
         #expect(idle.showsLastError)
         #expect(idle.cardAction == "Still failing after a retry.")
@@ -2460,7 +2469,12 @@ import Testing
         #expect(caughtUp.stateTitle == "Up to date")
         #expect(caughtUp.rowsSentLine == nil)
 
-        let errored = HealthIngestStatus(lastError: "Could not reach the server.", failureCount: 1, rewrite: window)
+        let errored = HealthIngestStatus(
+            lastError: "Could not reach the server.",
+            failureKind: .unreachable,
+            failureCount: 1,
+            rewrite: window
+        )
         #expect(errored.stateTitle == HealthIngestStatus.rewritingTitle)
         #expect(!errored.showsLastError)
     }
@@ -2487,7 +2501,7 @@ import Testing
         let failed = await reader.backfill(preferences: preferences, pageLimit: 50, maxPages: 4, sink: { _ in
             Issue.record("A failed HealthKit page is not uploaded")
         })
-        #expect(failed == [HealthIngestStatus.pausedUntilUnlock])
+        #expect(failed == [HealthIngestHealthKitReader.pausedFailure()])
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
         #expect(queries.sampleFormats.count == 1)
 
@@ -2509,7 +2523,7 @@ import Testing
             maxPagesPerKind: 1,
             sink: { _ in Issue.record("A failed anchored read is not uploaded") }
         )
-        #expect(incrementalFailed == [HealthIngestStatus.pausedUntilUnlock])
+        #expect(incrementalFailed == [HealthIngestHealthKitReader.pausedFailure()])
         #expect(queries.heartAnchors.count == 1)
         #expect(queries.heartAnchors[0] == nil)
         #expect(disk.loadAnchors()[HealthIngestType.heartRate] == nil)
@@ -2547,13 +2561,13 @@ import Testing
         let emptied = await reader.backfill(preferences: preferences, pageLimit: 50, maxPages: 1, sink: { _ in
             Issue.record("An empty locked page is not uploaded")
         })
-        #expect(emptied == [HealthIngestStatus.pausedUntilUnlock])
+        #expect(emptied == [HealthIngestHealthKitReader.pausedFailure()])
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
 
         queries.lockDuringSample = false
         queries.forbidQueries = true
         let skipped = await reader.backfill(preferences: preferences, pageLimit: 50, maxPages: 1, sink: { _ in })
-        #expect(skipped == [HealthIngestStatus.pausedUntilUnlock])
+        #expect(skipped == [HealthIngestHealthKitReader.pausedFailure()])
         #expect(queries.sampleCalls == 1)
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
     }
@@ -2568,6 +2582,7 @@ import Testing
         )
         let running = HealthIngestStatus(
             lastError: HealthIngestStatus.pausedUntilUnlock,
+            failureKind: .paused,
             backfillRunning: true,
             backfill: progress
         )
@@ -2578,20 +2593,19 @@ import Testing
         #expect(!running.showsBackfillPhase)
         #expect(running.backfill != nil)
 
-        let idle = HealthIngestStatus(lastError: HealthIngestStatus.pausedUntilUnlock)
+        let idle = HealthIngestStatus(lastError: HealthIngestStatus.pausedUntilUnlock, failureKind: .paused)
         #expect(idle.stateTitle == HealthIngestStatus.pausedTitle)
         #expect(!idle.showsLastError)
 
         let legacy = HealthIngestStatus(lastError: "heart_rate: Protected health data is inaccessible")
-        #expect(legacy.isPausedUntilUnlock)
-        #expect(legacy.stateTitle == HealthIngestStatus.pausedTitle)
-        #expect(!legacy.showsLastError)
+        #expect(!legacy.isPausedUntilUnlock)
+        #expect(legacy.stateTitle == "Up to date")
 
-        let server = HealthIngestStatus(lastError: "Could not reach the server.", failureCount: 1)
+        let server = HealthIngestStatus(lastError: "Could not reach the server.", failureKind: .unreachable, failureCount: 1)
         #expect(!server.isPausedUntilUnlock)
         #expect(!server.showsLastError)
         #expect(server.stateTitle == "Up to date")
-        let persistent = HealthIngestStatus(lastError: "Could not reach the server.", failureCount: 2)
+        let persistent = HealthIngestStatus(lastError: "Could not reach the server.", failureKind: .unreachable, failureCount: 2)
         #expect(persistent.showsLastError)
         #expect(persistent.stateTitle == HealthIngestStatus.cantReachTitle)
     }
@@ -2599,9 +2613,17 @@ import Testing
     @Test func lockedPauseClearsAfterTheNextReadSucceeds() throws {
         let disk = try makeDisk()
         let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        let mislabeled = HealthIngestStatus(
+            lastError: "heart_rate: Protected health data is inaccessible",
+            failureKind: .read,
+            failureCount: 2
+        )
+        #expect(!mislabeled.isPausedUntilUnlock)
+        #expect(mislabeled.stateTitle == HealthIngestStatus.readFailedTitle)
+
         uploader.applyHealthReadResult(
             attempted: true,
-            messages: ["heart_rate: Protected health data is inaccessible"]
+            failures: [HealthIngestHealthKitReader.pausedFailure()]
         )
         let paused = uploader.currentSnapshot()
         #expect(paused.lastError == HealthIngestStatus.pausedUntilUnlock)
@@ -2609,18 +2631,24 @@ import Testing
         #expect(!paused.showsLastError)
         #expect(paused.stateTitle == HealthIngestStatus.pausedTitle)
 
-        uploader.applyHealthReadResult(attempted: true, messages: [])
+        uploader.applyHealthReadResult(attempted: true, failures: [])
         let cleared = uploader.currentSnapshot()
         #expect(cleared.lastError == nil)
         #expect(!cleared.isPausedUntilUnlock)
         #expect(cleared.stateTitle == "Up to date")
 
-        uploader.applyHealthReadResult(attempted: true, messages: ["workout timed out"])
-        uploader.applyHealthReadResult(attempted: true, messages: [])
+        uploader.applyHealthReadResult(
+            attempted: true,
+            failures: [HealthIngestFailure(kind: .read, message: "workout timed out")]
+        )
+        uploader.applyHealthReadResult(attempted: true, failures: [])
         #expect(uploader.currentSnapshot().lastError == "workout timed out")
         #expect(!uploader.currentSnapshot().showsLastError)
 
-        uploader.applyHealthReadResult(attempted: true, messages: [HealthIngestStatus.pausedUntilUnlock])
+        uploader.applyHealthReadResult(
+            attempted: true,
+            failures: [HealthIngestHealthKitReader.pausedFailure()]
+        )
         #expect(uploader.currentSnapshot().lastError == "workout timed out")
         #expect(uploader.currentSnapshot().stateTitle == "Up to date")
     }
@@ -2637,6 +2665,7 @@ import Testing
 
         let token = HealthIngestStatus(
             lastError: HealthIngestStatus.tokenRejectedError,
+            failureKind: .tokenRejected,
             queueDepth: 12,
             backfillRunning: true,
             backfill: progress
@@ -2650,6 +2679,7 @@ import Testing
 
         let device = HealthIngestStatus(
             lastError: HealthIngestStatus.deviceIdRejectedError,
+            failureKind: .deviceRejected,
             queueDepth: 12,
             backfillRunning: true,
             backfill: progress
@@ -2664,6 +2694,7 @@ import Testing
 
         let paused = HealthIngestStatus(
             lastError: HealthIngestStatus.pausedUntilUnlock,
+            failureKind: .paused,
             queueDepth: 4,
             backfillRunning: true,
             backfill: progress
@@ -2686,6 +2717,7 @@ import Testing
 
         let stalled = HealthIngestStatus(
             lastError: "Could not reach the server (code -1009).",
+            failureKind: .unreachable,
             queueDepth: 3,
             failureCount: 1,
             backfillRunning: true,
@@ -2696,7 +2728,12 @@ import Testing
         #expect(stalled.showsStatusSpinner)
         #expect(stalled.showsBackfillPhase)
 
-        let failed = HealthIngestStatus(lastError: "workout timed out", queueDepth: 8, failureCount: 2)
+        let failed = HealthIngestStatus(
+            lastError: "workout timed out",
+            failureKind: .read,
+            queueDepth: 8,
+            failureCount: 2
+        )
         #expect(failed.stateTitle == HealthIngestStatus.readFailedTitle)
         #expect(failed.showsLastError)
         #expect(!failed.showsStatusSpinner)
@@ -3205,12 +3242,20 @@ import Testing
     }
 
     @Test func cardStaysQuietUntilTheSecondNetworkFailure() {
-        let first = HealthIngestStatus(lastError: "Could not reach the server (code -1001).", failureCount: 1)
+        let first = HealthIngestStatus(
+            lastError: "Could not reach the server (code -1001).",
+            failureKind: .unreachable,
+            failureCount: 1
+        )
         #expect(first.stateTitle == "Up to date")
         #expect(!first.showsLastError)
         #expect(first.cardAction == nil)
 
-        let second = HealthIngestStatus(lastError: "Could not reach the server (code -1001).", failureCount: 2)
+        let second = HealthIngestStatus(
+            lastError: "Could not reach the server (code -1001).",
+            failureKind: .unreachable,
+            failureCount: 2
+        )
         #expect(second.stateTitle == HealthIngestStatus.cantReachTitle)
         #expect(second.cardAction == "Still failing after a retry.")
 
@@ -3220,27 +3265,40 @@ import Testing
 
         let rejected = HealthIngestStatus(
             lastError: HealthIngestStatus.tokenRejectedError,
+            failureKind: .tokenRejected,
             failureCount: 1
         )
         #expect(rejected.stateTitle == HealthIngestStatus.tokenRejectedTitle)
         #expect(rejected.cardAction == "Replace the token on the Server screen.")
 
-        let oneRecord = HealthIngestStatus(lastError: "A record was rejected: heart_rate sample: missing unit", failureCount: 0)
+        let oneRecord = HealthIngestStatus(
+            lastError: "A record was rejected: heart_rate sample: missing unit",
+            failureKind: .recordRejected,
+            failureCount: 0
+        )
         #expect(oneRecord.cardAction == nil)
         #expect(oneRecord.stateTitle == "Up to date")
 
-        let http = HealthIngestStatus(lastError: "The server returned HTTP 500.", failureCount: 1)
+        let http = HealthIngestStatus(lastError: "The server returned HTTP 500.", failureKind: .http, failureCount: 1)
         #expect(http.cardAction == nil)
-        let httpAgain = HealthIngestStatus(lastError: "The server returned HTTP 500.", failureCount: 2)
+        let httpAgain = HealthIngestStatus(lastError: "The server returned HTTP 500.", failureKind: .http, failureCount: 2)
         #expect(httpAgain.stateTitle == HealthIngestStatus.serverErrorTitle)
 
-        let unreadable = HealthIngestStatus(lastError: HealthIngestStatus.unreadableResponseError, failureCount: 1)
+        let unreadable = HealthIngestStatus(
+            lastError: HealthIngestStatus.unreadableResponseError,
+            failureKind: .unreadableResponse,
+            failureCount: 1
+        )
         #expect(unreadable.cardAction == nil)
-        let queue = HealthIngestStatus(lastError: HealthIngestStatus.queueOpenError, failureCount: 0)
+        let queue = HealthIngestStatus(
+            lastError: HealthIngestStatus.queueOpenError,
+            failureKind: .queueOpen,
+            failureCount: 0
+        )
         #expect(queue.stateTitle == HealthIngestStatus.queueOpenTitle)
-        let encode = HealthIngestStatus(lastError: HealthIngestStatus.encodeError, failureCount: 0)
+        let encode = HealthIngestStatus(lastError: HealthIngestStatus.encodeError, failureKind: .encode, failureCount: 0)
         #expect(encode.stateTitle == HealthIngestStatus.encodeTitle)
-        let dropped = HealthIngestStatus(lastError: HealthIngestStatus.oversizedError, failureCount: 0)
+        let dropped = HealthIngestStatus(lastError: HealthIngestStatus.oversizedError, failureKind: .oversized, failureCount: 0)
         #expect(dropped.stateTitle == HealthIngestStatus.oversizedTitle)
     }
 
@@ -3249,7 +3307,11 @@ import Testing
         let twoMinutes = now.addingTimeInterval(-120)
         #expect(HealthIngestStatus.lastSuccessPhrase(at: twoMinutes, now: now) == "Last success · 2 min ago")
         #expect(HealthIngestStatus.lastSuccessPhrase(at: nil, now: now) == "No successful upload yet")
-        let paused = HealthIngestStatus(lastSuccess: twoMinutes, lastError: HealthIngestStatus.pausedUntilUnlock)
+        let paused = HealthIngestStatus(
+            lastSuccess: twoMinutes,
+            lastError: HealthIngestStatus.pausedUntilUnlock,
+            failureKind: .paused
+        )
         #expect(paused.stateTitle == HealthIngestStatus.pausedTitle)
         #expect(paused.lastSuccessPhrase(now: now) == "Last success · 2 min ago")
     }
@@ -3280,7 +3342,7 @@ import Testing
 
     @Test func horizonKeepsThePayloadAndCapsThePickerAtOneYear() {
         #expect(HealthIngestWire.schemaVersion == 1)
-        #expect(HealthIngestWire.mappingVersion == 9)
+        #expect(HealthIngestWire.mappingVersion == 10)
         #expect(HealthIngestHorizon.days == 365)
         #expect(HealthIngestHorizon.legacyDays == 90)
         #expect(HealthIngestHorizon.clamp(0) == 1)

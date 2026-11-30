@@ -1,0 +1,21 @@
+---
+description: Log analysis values as typed health-ingest fields; never parse display text.
+alwaysApply: true
+---
+
+# Structured data logging
+
+This applies to Trio's health-ingest uploader and any logging that analysis or the server will read.
+
+- If analysis needs a value, log it as a structured, typed field at the source: bool, number, enum, UUID, or timestamp. Map typed enums through an exhaustive switch. Never derive a value by parsing notes, log or reason text, error messages, display names, or other human-readable strings. Message text is for display only.
+- The uploader sends fields explicitly, including `false`, with stable names. Do not omit a false or zero to mean "absent."
+- Older rows use fields that are already stored. A missing field is unknown. Never infer it from text.
+- String enums match shared constants exactly. Do not use a substring or a regex. Prefer a typed or numeric identifier over a user-editable name.
+- Contract tests pin every wire field name and enum the server and analysis depend on. For dosing code, tests prove the outputs are identical with logging on or off. Logging, UI, and telemetry never change the standard dosing path: carb timestamps, notes, carb storage, FPU generation, COB, the bolus calculator, bolus delivery, or determineBasal inputs.
+
+Review checklist:
+
+- No free-text parsing.
+- New fields are typed and contract-tested.
+- Older rows are handled without text inference.
+- Dosing is unchanged, and tests show that.

@@ -64,6 +64,8 @@ enum WatchMessageKeys {
 
     // Notification Actions
     static let snoozeDuration = "snoozeDuration"
+    /// Watch "Eating now" on a meal-time reminder. The phone records the time and does not snooze.
+    static let mealReminderEatingNow = "mealReminderEatingNow"
     static let snoozeUntilDate = "snoozeUntilDate"
 
     // Forecast

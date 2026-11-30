@@ -645,6 +645,7 @@ enum DosingEngine {
         }
 
         var newDetermination = determination
+        newDetermination.iobLimitReached = true
         newDetermination.reason += "IOB \(iob.jsRounded(scale: 2)) > max_iob \(maxIob)"
 
         let roundedBasal = TempBasalFunctions.roundBasal(profile: profile, basalRate: basal)
@@ -686,6 +687,7 @@ enum DosingEngine {
         ).jsRounded(scale: 2)
 
         if insulinRequired > maxIob - currentIob {
+            newDetermination.iobLimitReached = true
             newDetermination.reason += "max_iob \(maxIob), "
             // Important: on this path insulinRequired gets rounded
             // to three decimal places, not 2 like on the default path

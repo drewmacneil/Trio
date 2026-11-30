@@ -54,7 +54,7 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
         switch self {
         case .activity: return [HealthIngestType.activeEnergy, HealthIngestType.exerciseMinutes]
         case .adjustments: return [HealthIngestType.override, HealthIngestType.tempTarget]
-        case .carbs: return [HealthIngestType.carbs]
+        case .carbs: return [HealthIngestType.carbs, HealthIngestType.mealReminder]
         case .glucose: return [HealthIngestType.glucose, HealthIngestType.cgmEvent]
         case .heart: return [HealthIngestType.heartRate, HealthIngestType.hrv, HealthIngestType.restingHR]
         case .insulin: return [
@@ -187,14 +187,35 @@ enum HealthIngestBackfillPhase {
     }
 
     /// Network and HTTP upload failures. A HealthKit read error is not one of these,
-    /// and a locked phone keeps its own pause line.
-    static func uploadsAreFailing(lastError: String?) -> Bool {
-        guard let lastError, !lastError.isEmpty else { return false }
-        if lastError.hasPrefix("Could not reach the server") { return true }
-        if lastError.hasPrefix("The server returned HTTP ") { return true }
-        if lastError == HealthIngestStatus.unreadableResponseError { return true }
-        return false
+    /// and a locked phone keeps its own pause line. The kind is set where the
+    /// failure is recorded. The display sentence is not inspected.
+    static func uploadsAreFailing(kind: HealthIngestFailureKind?) -> Bool {
+        switch kind {
+        case .unreachable, .http, .unreadableResponse: return true
+        default: return false
+        }
     }
+}
+
+/// Why the last upload or read failed. The card and the history line switch on this,
+/// never on the display sentence stored beside it.
+enum HealthIngestFailureKind: String, Codable, Equatable {
+    case paused
+    case tokenRejected
+    case deviceRejected
+    case unreachable
+    case http
+    case unreadableResponse
+    case read
+    case queueOpen
+    case encode
+    case oversized
+    case recordRejected
+}
+
+struct HealthIngestFailure: Equatable {
+    var kind: HealthIngestFailureKind
+    var message: String
 }
 
 struct HealthIngestBackfillProgress: Equatable {
@@ -307,6 +328,9 @@ enum HealthIngestBackfillRestore {
 struct HealthIngestStatus: Equatable {
     var lastSuccess: Date?
     var lastError: String?
+    /// Set with `lastError`. Nil when an older status file has a sentence and no kind.
+    /// A sentence alone does not classify the card.
+    var failureKind: HealthIngestFailureKind? = nil
     /// Trio rows plus Health rows still waiting.
     var queueDepth: Int = 0
     /// Trio rows included in `queueDepth`. These leave the queue before HealthKit backfill.
@@ -358,18 +382,11 @@ struct HealthIngestStatus: Equatable {
     static let deviceIdRejectedError = "The server returned 403. The device id must match the token's device id."
     static let deviceIdRejectedTitle = "Device id rejected"
 
-    /// The locked-device line. Older builds stored `heart_rate: Protected health data is inaccessible`.
-    static func isPausedUntilUnlock(_ message: String?) -> Bool {
-        guard let message, !message.isEmpty else { return false }
-        if message == pausedUntilUnlock { return true }
-        return message.hasSuffix("Protected health data is inaccessible")
-    }
+    var isPausedUntilUnlock: Bool { failureKind == .paused }
 
-    var isPausedUntilUnlock: Bool { Self.isPausedUntilUnlock(lastError) }
+    var isTokenRejected: Bool { failureKind == .tokenRejected }
 
-    var isTokenRejected: Bool { lastError == Self.tokenRejectedError }
-
-    var isDeviceIdRejected: Bool { lastError == Self.deviceIdRejectedError }
+    var isDeviceIdRejected: Bool { failureKind == .deviceRejected }
 
     /// A persistent, actionable problem. A first network or read failure stays off the card.
     /// A rejected record never appears here.
@@ -417,7 +434,7 @@ struct HealthIngestStatus: Equatable {
     /// The dot's title. A persistent problem takes the card. A locked phone is "Paused".
     /// "Up to date" requires an empty queue and a cleared rewrite cursor.
     var stateTitle: String {
-        if let title = HealthIngestCardPolicy.title(for: lastError, failureCount: failureCount) {
+        if let title = HealthIngestCardPolicy.title(for: failureKind, failureCount: failureCount) {
             return title
         }
         if isPausedUntilUnlock { return Self.pausedTitle }
@@ -429,7 +446,7 @@ struct HealthIngestStatus: Equatable {
 
     /// Red sentence under the title. Nil for a silent first failure and for record rejections.
     var cardAction: String? {
-        HealthIngestCardPolicy.action(for: lastError, failureCount: failureCount)
+        HealthIngestCardPolicy.action(for: failureKind, message: lastError, failureCount: failureCount)
     }
 
     func lastSuccessPhrase(now: Date = Date()) -> String {
@@ -460,8 +477,8 @@ enum HealthIngestCardPolicy {
     /// Network, other HTTP, an unreadable response, and read errors wait for a second failed pass.
     static let persistedFailureCount = 2
 
-    static func title(for message: String?, failureCount: Int) -> String? {
-        guard let issue = visible(message, failureCount: failureCount) else { return nil }
+    static func title(for kind: HealthIngestFailureKind?, failureCount: Int) -> String? {
+        guard let issue = visible(kind, failureCount: failureCount) else { return nil }
         switch issue {
         case .tokenRejected: return HealthIngestStatus.tokenRejectedTitle
         case .deviceRejected: return HealthIngestStatus.deviceIdRejectedTitle
@@ -475,8 +492,8 @@ enum HealthIngestCardPolicy {
         }
     }
 
-    static func action(for message: String?, failureCount: Int) -> String? {
-        guard let issue = visible(message, failureCount: failureCount) else { return nil }
+    static func action(for kind: HealthIngestFailureKind?, message: String?, failureCount: Int) -> String? {
+        guard let issue = visible(kind, failureCount: failureCount) else { return nil }
         switch issue {
         case .tokenRejected: return "Replace the token on the Server screen."
         case .deviceRejected: return "The device id has to match the token."
@@ -508,8 +525,8 @@ enum HealthIngestCardPolicy {
         }
     }
 
-    private static func visible(_ message: String?, failureCount: Int) -> Issue? {
-        guard let issue = classify(message) else { return nil }
+    private static func visible(_ kind: HealthIngestFailureKind?, failureCount: Int) -> Issue? {
+        guard let issue = classify(kind) else { return nil }
         switch issue {
         case .recordRejected, .paused: return nil
         case _ where issue.showsImmediately: return issue
@@ -518,19 +535,21 @@ enum HealthIngestCardPolicy {
         }
     }
 
-    private static func classify(_ message: String?) -> Issue? {
-        guard let message, !message.isEmpty else { return nil }
-        if HealthIngestStatus.isPausedUntilUnlock(message) { return .paused }
-        if message == HealthIngestStatus.tokenRejectedError { return .tokenRejected }
-        if message == HealthIngestStatus.deviceIdRejectedError { return .deviceRejected }
-        if message == HealthIngestStatus.queueOpenError { return .queueOpen }
-        if message == HealthIngestStatus.encodeError { return .encode }
-        if message == HealthIngestStatus.oversizedError { return .oversized }
-        if message == HealthIngestStatus.unreadableResponseError { return .unreadableResponse }
-        if message.hasPrefix("Could not reach the server") { return .unreachable }
-        if message.hasPrefix("The server returned HTTP ") { return .http }
-        if message.hasPrefix("A record was rejected:") { return .recordRejected }
-        return .read
+    private static func classify(_ kind: HealthIngestFailureKind?) -> Issue? {
+        switch kind {
+        case .paused: return .paused
+        case .tokenRejected: return .tokenRejected
+        case .deviceRejected: return .deviceRejected
+        case .queueOpen: return .queueOpen
+        case .encode: return .encode
+        case .oversized: return .oversized
+        case .unreadableResponse: return .unreadableResponse
+        case .unreachable: return .unreachable
+        case .http: return .http
+        case .recordRejected: return .recordRejected
+        case .read: return .read
+        case nil: return nil
+        }
     }
 }
 

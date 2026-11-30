@@ -518,7 +518,11 @@ final class HealthIngestHealthKitReader {
     }
 
     private static func mapSleep(_ sample: HKCategorySample) -> HealthIngestRecord? {
-        let payload = HealthIngestHealthMapping.sleepPayload(hkValue: sample.value)
+        let payload = HealthIngestHealthMapping.sleepPayload(
+            hkValue: sample.value,
+            sourceBundleIdentifier: sample.sourceRevision.source.bundleIdentifier,
+            productType: sample.sourceRevision.productType
+        )
         guard case .value(let end) = HealthIngestHealthMapping.sampleEnd(
             recordType: HealthIngestType.sleepStage,
             start: sample.startDate,
@@ -700,7 +704,7 @@ enum HealthIngestHealthMapping {
         energyKcal: Double?,
         distanceMeters: Double?,
         avgHeartRate: Double?,
-        workoutActivityType: Int? = nil
+        workoutActivityType: Int
     ) -> HealthIngestJSON? {
         let name = activity.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty else { return nil }
@@ -711,15 +715,23 @@ enum HealthIngestHealthMapping {
             "energyKcal": energyKcal.flatMap(HealthIngestPayload.finiteNumber),
             "distanceMeters": distanceMeters.flatMap(HealthIngestPayload.finiteNumber),
             "avgHeartRate": avgHeartRate.flatMap(HealthIngestPayload.finiteNumber),
-            "workoutActivityType": workoutActivityType.map { .number(Double($0)) },
+            "workoutActivityType": .number(Double(workoutActivityType)),
             "source": .string(source)
         ])
     }
 
-    static func sleepPayload(hkValue: Int) -> HealthIngestJSON {
+    /// `sourceBundleIdentifier` and `productType` are the typed HealthKit source.
+    /// A real sleep sample always has a bundle id. `productType` is sent when Apple set one.
+    static func sleepPayload(
+        hkValue: Int,
+        sourceBundleIdentifier: String? = nil,
+        productType: String? = nil
+    ) -> HealthIngestJSON {
         .object([
             "stage": .string(HealthIngestSleep.stage(hkValue: hkValue)),
-            "source": .string(source)
+            "source": .string(source),
+            "sourceBundleIdentifier": HealthIngestProvenance.accepted(sourceBundleIdentifier).map { .string($0) },
+            "productType": HealthIngestProvenance.accepted(productType).map { .string($0) }
         ])
     }
 

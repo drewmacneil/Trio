@@ -267,11 +267,11 @@ import Testing
 
         #expect(EventType.pumpSuspend.rawValue == "PumpSuspend")
         #expect(EventType.pumpResume.rawValue == "PumpResume")
-        #expect(EventType.nsSiteChange.rawValue == "Site Change")
         #expect(PumpEventStored.EventType.pumpSuspend.rawValue == "PumpSuspend")
         #expect(PumpEventStored.EventType.pumpResume.rawValue == "PumpResume")
+        // The uploader sends the stored pump-event type. A site change is SiteChange.
+        // Nightscout spells that event "Site Change"; that string is not the uploaded type.
         #expect(PumpEventStored.EventType.siteChange.rawValue == "SiteChange")
-        #expect(PumpEventStored.EventType.nsSiteChange.rawValue == "Site Change")
         #expect(HealthIngestDiabetesAdapter.bolusSource(linked: nil, isSMB: true) == "automatic")
         #expect(HealthIngestDiabetesAdapter.bolusSource(linked: "phone", isSMB: true) == "phone")
         #expect(HealthIngestDiabetesAdapter.bolusSource(linked: "watch", isSMB: false) == "watch")
@@ -287,6 +287,138 @@ import Testing
         #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.asleepREM.rawValue) == "rem")
         #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.awake.rawValue) == "awake")
         #expect(HealthIngestSleep.stage(hkValue: HKCategoryValueSleepAnalysis.inBed.rawValue) == "inBed")
+
+        let sleep = HealthIngestHealthMapping.sleepPayload(
+            hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+            sourceBundleIdentifier: "com.apple.health",
+            productType: "Watch6,1"
+        )
+        let sleepWire = try json(sleep)
+        #expect(sleepWire["stage"] as? String == "core")
+        #expect(sleepWire["sourceBundleIdentifier"] as? String == "com.apple.health")
+        #expect(sleepWire["productType"] as? String == "Watch6,1")
+    }
+
+    @Test func uploaderSendsSiteChangeWithoutASpace() async throws {
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let mapped = await context.perform {
+            let event = PumpEventStored(context: context)
+            event.id = "site-1"
+            event.timestamp = Date(timeIntervalSince1970: 1_700_000_000)
+            event.type = PumpEventStored.EventType.siteChange.rawValue
+            return HealthIngestDiabetesAdapter.mapPump(event, includeInsulin: true, includeEvents: true)
+        }
+        let record = try #require(mapped)
+        let payload = try jsonObject(record)
+        #expect(payload["event"] as? String == "SiteChange")
+        #expect(record.type == HealthIngestType.pumpEvent)
+    }
+
+    @Test func resendKeepsTheLoopFieldsTheFirstSendWrote() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-resend-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let start = Date().addingTimeInterval(-3600)
+        let note = HealthIngestLoopCapture.Note(
+            start: start,
+            timeZone: HealthIngestTime.zoneIdentifier,
+            autosensRaw: nil,
+            effectiveProfileId: "profile-1",
+            effectivePayload: nil,
+            dynamicIsf: nil,
+            iobBreakdown: nil,
+            meal: nil,
+            determination: [
+                "minPredBG": .number(88),
+                "minGuardBG": .number(90)
+            ],
+            profileISF: 40,
+            maxSafeBasal: 3.5,
+            iobLimitReached: false
+        )
+        HealthIngestLoopCapture.storeNoteForTests(note)
+
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let first = await context.perform { () -> HealthIngestRecord? in
+            let row = Self.loopRow(in: context, at: start, insulinSensitivity: 99)
+            return HealthIngestDiabetesAdapter.loopRecord(from: row)
+        }
+        HealthIngestLoopCapture.dropNotesForTests()
+        let resend = await context.perform { () -> HealthIngestRecord? in
+            let request = OrefDetermination.fetchRequest()
+            request.fetchLimit = 1
+            let row = try? context.fetch(request).first
+            return row.flatMap { HealthIngestDiabetesAdapter.loopRecord(from: $0) }
+        }
+        let firstRecord = try #require(first)
+        let resendRecord = try #require(resend)
+        let firstPayload = try json(firstRecord.payload)
+        let resendPayload = try json(resendRecord.payload)
+        #expect(Set(firstPayload.keys) == Set(resendPayload.keys))
+        #expect(HealthIngestCanonicalJSON.string(firstRecord.payload) == HealthIngestCanonicalJSON.string(resendRecord.payload))
+        for key in ["minPredBG", "minGuardBG", "effectiveProfileId", "profileISF"] {
+            #expect(firstPayload[key] != nil)
+            #expect(resendPayload[key] != nil)
+        }
+        #expect((resendPayload["profileISF"] as? NSNumber)?.doubleValue == 40)
+        #expect((resendPayload["minPredBG"] as? NSNumber)?.doubleValue == 88)
+        #expect((resendPayload["minGuardBG"] as? NSNumber)?.doubleValue == 90)
+        #expect(resendPayload["effectiveProfileId"] as? String == "profile-1")
+        #expect((resendPayload["iobLimitReached"] as? NSNumber)?.boolValue == false)
+
+        let stale = start.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 2) * 24 * 3600)
+        HealthIngestLoopCapture.storeNoteForTests(
+            HealthIngestLoopCapture.Note(
+                start: stale,
+                timeZone: HealthIngestTime.zoneIdentifier,
+                autosensRaw: nil,
+                effectiveProfileId: "old-profile",
+                effectivePayload: nil,
+                dynamicIsf: nil,
+                iobBreakdown: nil,
+                meal: nil,
+                determination: ["minPredBG": .number(70), "minGuardBG": .number(72)],
+                profileISF: 55,
+                maxSafeBasal: 2,
+                iobLimitReached: true
+            )
+        )
+        HealthIngestLoopCapture.dropNotesForTests()
+        let omitted = await context.perform { () -> HealthIngestRecord? in
+            let row = Self.loopRow(in: context, at: stale, insulinSensitivity: 99)
+            return HealthIngestDiabetesAdapter.loopRecord(from: row)
+        }
+        let omittedRecord = try #require(omitted)
+        let omittedPayload = try json(omittedRecord.payload)
+        let wire = HealthIngestCanonicalJSON.string(omittedRecord.payload)
+        for key in ["minPredBG", "minGuardBG", "effectiveProfileId", "profileISF", "maxSafeBasal", "iobLimitReached"] {
+            #expect(omittedPayload[key] == nil)
+            #expect(!wire.contains("\"\(key)\":null"))
+        }
+        #expect(omittedPayload["isf"] != nil)
+    }
+
+    private static func loopRow(in context: NSManagedObjectContext, at start: Date, insulinSensitivity: Double) -> OrefDetermination {
+        let row = OrefDetermination(context: context)
+        row.id = UUID()
+        row.deliverAt = start
+        row.timestamp = start
+        row.enacted = false
+        row.insulinReq = NSDecimalNumber(value: 0.4)
+        row.rate = NSDecimalNumber(value: 1.1)
+        row.duration = 30
+        row.smbToDeliver = NSDecimalNumber(value: 0)
+        row.scheduledBasal = NSDecimalNumber(value: 0.8)
+        row.insulinSensitivity = NSDecimalNumber(value: insulinSensitivity)
+        row.iob = NSDecimalNumber(value: 1)
+        row.cob = 0
+        row.reason = "unchanged"
+        return row
     }
 
     private func jsonObject(_ record: HealthIngestRecord) throws -> [String: Any] {

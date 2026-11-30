@@ -107,6 +107,7 @@ enum HealthIngestTherapy {
         pendingClaims = []
         HealthIngestLiveCGM.discardCachedStore()
         HealthIngestMealReminder.resetForTests()
+        HealthIngestLoopCapture.useTestDirectory(url)
         beforeDiskRead = nil
         afterLoad = nil
         lock.unlock()

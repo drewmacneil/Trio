@@ -260,7 +260,7 @@ struct HealthIngestDiabetesAdapter {
         request.relationshipKeyPathsForPrefetching = ["forecasts", "forecasts.forecastValues"]
         request.fetchBatchSize = 32
         return try await context.perform {
-            try context.fetch(request).compactMap(Self.mapLoop)
+            try context.fetch(request).compactMap { Self.loopRecord(from: $0) }
         }
     }
 
@@ -710,6 +710,13 @@ struct HealthIngestDiabetesAdapter {
         )
     }
 
+    /// Live upload and Core Data resend. There is no second serializer.
+    /// `OrefDetermination` does not store minPredBG, minGuardBG, effectiveProfileId,
+    /// or profileISF. Those come from the capture note or `loop-fields.json`.
+    static func loopRecord(from row: OrefDetermination) -> HealthIngestRecord? {
+        mapLoop(row)
+    }
+
     private static func mapLoop(_ row: OrefDetermination) -> HealthIngestRecord? {
         let start = row.deliverAt ?? row.timestamp
         guard let start else { return nil }
@@ -722,6 +729,7 @@ struct HealthIngestDiabetesAdapter {
             predictions[name] = .array(values)
         }
         let note = HealthIngestLoopCapture.lookup(start: start)
+        let kept = HealthIngestLoopCapture.keptFields(start: start)
         var determinationFields: [String: HealthIngestJSON?] = [
             "reason": row.reason.map { .string($0) } ?? .null,
             "iob": .decimal(row.iob),
@@ -749,13 +757,20 @@ struct HealthIngestDiabetesAdapter {
                 determinationFields[key] = value
             }
         }
+        if determinationFields["minPredBG"] == nil, let value = kept?.minPredBG {
+            determinationFields["minPredBG"] = .number(value)
+        }
+        if determinationFields["minGuardBG"] == nil, let value = kept?.minGuardBG {
+            determinationFields["minGuardBG"] = .number(value)
+        }
         let enacted = Self.enactedPayload(row)
         let payload = Self.loopPayload(
             row: row,
             predictions: predictions,
             determination: .object(determinationFields),
             enacted: enacted,
-            note: note
+            note: note,
+            kept: kept
         )
         return record(
             type: HealthIngestType.loopCycle,
@@ -847,7 +862,8 @@ struct HealthIngestDiabetesAdapter {
         predictions: [String: HealthIngestJSON],
         determination: HealthIngestJSON,
         enacted: HealthIngestJSON,
-        note: HealthIngestLoopCapture.Note?
+        note: HealthIngestLoopCapture.Note?,
+        kept: HealthIngestLoopCapture.KeptFields?
     ) -> HealthIngestJSON {
         let iob: HealthIngestJSON? = .decimal(row.iob)
         let cob: HealthIngestJSON = .number(Double(row.cob))
@@ -865,7 +881,7 @@ struct HealthIngestDiabetesAdapter {
             "reason": reason,
             "predictions": .object(predictions),
             "enacted": enacted,
-            "effectiveProfileId": note?.effectiveProfileId.map { .string($0) },
+            "effectiveProfileId": (kept?.effectiveProfileId ?? note?.effectiveProfileId).map { .string($0) },
             "timeZone": .string(zone),
             "appGitSha": HealthIngestBuild.gitSha.map { .string($0) },
             "dynamicIsf": note?.dynamicIsf,
@@ -876,13 +892,17 @@ struct HealthIngestDiabetesAdapter {
             "rate": .decimal(row.rate),
             "duration": .decimal(row.duration),
             "scheduledBasal": .decimal(row.scheduledBasal),
-            "profileISF": note?.profileISF.map { .number($0) },
-            "maxSafeBasal": note?.maxSafeBasal.map { .number($0) },
-            "iobLimitReached": note?.iobLimitReached.map { .bool($0) }
+            "profileISF": (kept?.profileISF ?? note?.profileISF).map { .number($0) },
+            "maxSafeBasal": (kept?.maxSafeBasal ?? note?.maxSafeBasal).map { .number($0) },
+            "iobLimitReached": (kept?.iobLimitReached ?? note?.iobLimitReached).map { .bool($0) }
         ]
-        if let extra = note?.determination {
-            if let value = extra["minPredBG"] { fields["minPredBG"] = value }
-            if let value = extra["minGuardBG"] { fields["minGuardBG"] = value }
+        // A missing capture omits the key. Null is not sent. The stored
+        // insulinSensitivity column is not a stand-in for profileISF.
+        if let value = kept?.minPredBG.map(HealthIngestJSON.number) ?? note?.determination?["minPredBG"] {
+            fields["minPredBG"] = value
+        }
+        if let value = kept?.minGuardBG.map(HealthIngestJSON.number) ?? note?.determination?["minGuardBG"] {
+            fields["minGuardBG"] = value
         }
         let glucose = row.glucose?.doubleValue
         let eventual = row.eventualBG?.doubleValue

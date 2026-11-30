@@ -80,12 +80,19 @@ enum HealthIngestWire {
     /// `source` in the payload. The source was already in the record id. It does
     /// not clear HealthKit cursors or anchors and does not start a HealthKit backfill.
     /// 10 resets HealthKit cursors so samples are sent again with `productType`
-    /// and workouts with `workoutActivityType`. It also rewinds Core Data so
-    /// stored carbs send `isFPU` for both true and false, and stored loop cycles
-    /// send `smbUnits` from the stored row. `profileISF`, `maxSafeBasal`, and
-    /// `iobLimitReached` are on the loop note, so only a cycle whose note is
-    /// still on the phone gains them. Meal reminder rows are new and are not
-    /// reread from Core Data.
+    /// and workouts with `workoutActivityType`. Sleep samples also send
+    /// `sourceBundleIdentifier` and, when Apple set one, `productType`. It also
+    /// rewinds Core Data so stored carbs send `isFPU` for both true and false,
+    /// and stored loop cycles send `smbUnits` from the stored row. A loop resend
+    /// uses the same `loopRecord` serializer as the first upload. `minPredBG`,
+    /// `minGuardBG`, `effectiveProfileId`, `profileISF`, `maxSafeBasal`, and
+    /// `iobLimitReached` are not columns on `OrefDetermination`. They are kept
+    /// in `loop-fields.json` for 90 days, which is the Core Data rewind. A resend
+    /// with no stored value omits that key. It does not send null, and it does
+    /// not copy `profileISF` from `insulinSensitivity`. `autosensRaw`,
+    /// `dynamicIsf`, `iobBreakdown`, and `meal` stay on the 40-note ring, so a
+    /// resend after that ring drops them omits those keys too. Meal reminder
+    /// rows are new and are not reread from Core Data.
     /// Each later version needs a step in `HealthIngestMappingUpgrade.steps`.
     /// A missing step resets the HealthKit backfill instead of skipping the resend.
     /// A longer history window is `HealthIngestHorizon`, not a new mapping version.

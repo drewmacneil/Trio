@@ -202,6 +202,86 @@ import Testing
         #expect(clampedResult.reason == clampedAgainResult.reason)
     }
 
+    @Test func capturingLoopFieldsDoesNotChangeInsulinRequired() {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-loop-fields-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let open = Determination(
+            id: nil,
+            reason: "",
+            units: nil,
+            insulinReq: nil,
+            eventualBG: nil,
+            sensitivityRatio: nil,
+            rate: nil,
+            duration: nil,
+            iob: nil,
+            cob: nil,
+            predictions: nil,
+            deliverAt: nil,
+            carbsReq: nil,
+            temp: .absolute,
+            bg: nil,
+            reservoir: nil,
+            isf: nil,
+            timestamp: nil,
+            tdd: nil,
+            current_target: nil,
+            minDelta: nil,
+            expectedDelta: nil,
+            minGuardBG: nil,
+            minPredBG: nil,
+            threshold: nil,
+            carbRatio: nil,
+            received: false
+        )
+        let (before, beforeResult) = DosingEngine.calculateInsulinRequired(
+            minForecastGlucose: 180,
+            eventualGlucose: 160,
+            targetGlucose: 100,
+            adjustedSensitivity: 50,
+            maxIob: 10,
+            currentIob: 1,
+            determination: open
+        )
+        HealthIngestLoopCapture.storeNoteForTests(
+            HealthIngestLoopCapture.Note(
+                start: Date(),
+                timeZone: HealthIngestTime.zoneIdentifier,
+                autosensRaw: nil,
+                effectiveProfileId: "profile-1",
+                effectivePayload: nil,
+                dynamicIsf: nil,
+                iobBreakdown: nil,
+                meal: nil,
+                determination: ["minPredBG": .number(88), "minGuardBG": .number(90)],
+                profileISF: 40,
+                maxSafeBasal: 3.5,
+                iobLimitReached: false
+            )
+        )
+        let (after, afterResult) = DosingEngine.calculateInsulinRequired(
+            minForecastGlucose: 180,
+            eventualGlucose: 160,
+            targetGlucose: 100,
+            adjustedSensitivity: 50,
+            maxIob: 10,
+            currentIob: 1,
+            determination: open
+        )
+        #expect(before == after)
+        #expect(beforeResult.insulinReq == afterResult.insulinReq)
+        #expect(beforeResult.rate == afterResult.rate)
+        #expect(beforeResult.duration == afterResult.duration)
+        #expect(beforeResult.units == afterResult.units)
+        #expect(beforeResult.reason == afterResult.reason)
+        #expect(beforeResult.minPredBG == afterResult.minPredBG)
+        #expect(beforeResult.minGuardBG == afterResult.minGuardBG)
+    }
+
     /// Notes are excluded: an armed reminder keeps the upstream prefix, and the rest of the row must match.
     private func carbShape(_ rows: [StoredCarb]) -> [StoredCarb] {
         rows.map { row in

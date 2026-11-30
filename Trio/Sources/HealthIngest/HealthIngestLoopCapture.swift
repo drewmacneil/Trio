@@ -21,6 +21,48 @@ enum HealthIngestLoopCapture {
         var iobLimitReached: Bool?
     }
 
+    /// Values a Core Data resend cannot read off `OrefDetermination`. The live
+    /// upload and the resend both go through `HealthIngestDiabetesAdapter.loopRecord`.
+    /// The row has no columns for these, and parsing `reason` is not a source.
+    /// `insulinSensitivity` is not `profileISF`: it may be a dynamic ISF.
+    ///
+    /// Kept for `retentionDays` beside the 40-note ring. A resend with no kept
+    /// value omits that key. It does not send null.
+    /// `minPredBG` and `minGuardBG` are omitted when the loop had no finite value.
+    /// `effectiveProfileId` is omitted when this loop was not captured.
+    /// `profileISF` is omitted when the profile schedule had no ISF at that time.
+    /// `maxSafeBasal` is omitted when the safe-rate function did not return a number.
+    /// `iobLimitReached` is omitted when this loop was not captured. A stored
+    /// false is sent as false. False is not used to mean "unknown".
+    ///
+    /// Still only on the 40-note ring, so a resend after that ring drops them
+    /// omits the key: `autosensRaw`, `dynamicIsf`, `iobBreakdown`, `meal`, and
+    /// the nested determination's `tdd`, `timestamp`, and note `predBGs`.
+    struct KeptFields: Codable, Equatable {
+        var start: Date
+        var minPredBG: Double?
+        var minGuardBG: Double?
+        var effectiveProfileId: String?
+        var profileISF: Double?
+        var maxSafeBasal: Double?
+        var iobLimitReached: Bool?
+
+        init(note: Note) {
+            start = note.start
+            minPredBG = Self.number(note.determination, "minPredBG")
+            minGuardBG = Self.number(note.determination, "minGuardBG")
+            effectiveProfileId = note.effectiveProfileId
+            profileISF = note.profileISF
+            maxSafeBasal = note.maxSafeBasal
+            iobLimitReached = note.iobLimitReached
+        }
+
+        private static func number(_ fields: [String: HealthIngestJSON]?, _ key: String) -> Double? {
+            guard case .number(let value)? = fields?[key], value.isFinite else { return nil }
+            return value
+        }
+    }
+
     struct Stat: Codable {
         var start: Date
         var end: Date
@@ -59,6 +101,62 @@ enum HealthIngestLoopCapture {
 
     static func lookup(start: Date) -> Note? {
         notes().first { abs($0.start.timeIntervalSince(start)) < 2 }
+    }
+
+    /// The note ring, or the field file once that ring has dropped the loop.
+    /// A note still in the ring is copied into the file so the next resend
+    /// keeps the typed fields. A loop older than `retentionDays` is not written.
+    static func keptFields(start: Date) -> KeptFields? {
+        let stored = loadKept()
+        if let found = match(stored, start: start) { return found }
+        guard let note = lookup(start: start) else { return nil }
+        let kept = KeptFields(note: note)
+        remember(kept)
+        return kept
+    }
+
+    /// Test seam. Saves one note and the same field file `store` writes.
+    static func storeNoteForTests(_ note: Note) {
+        saveNotes([note])
+        remember(KeptFields(note: note))
+    }
+
+    /// Test seam. Drops the note ring and leaves the field file in place.
+    static func dropNotesForTests() {
+        saveNotes([])
+    }
+
+    /// How long a resend can still see the typed loop fields. Matches the
+    /// Core Data rewind. Older stored determinations omit the keys.
+    static let retentionDays = 90
+
+    private static let keptLock = NSLock()
+    private static var directoryOverride: URL?
+
+    static func useTestDirectory(_ url: URL?) {
+        directoryOverride = url
+    }
+
+    private static func remember(_ kept: KeptFields) {
+        let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 24 * 3600)
+        guard kept.start >= cutoff else { return }
+        keptLock.lock()
+        defer { keptLock.unlock() }
+        var rows = (load("loop-fields.json") ?? [KeptFields]()).filter {
+            $0.start >= cutoff && abs($0.start.timeIntervalSince(kept.start)) >= 2
+        }
+        rows.append(kept)
+        save(rows, name: "loop-fields.json")
+    }
+
+    private static func loadKept() -> [KeptFields] {
+        keptLock.lock()
+        defer { keptLock.unlock() }
+        return load("loop-fields.json") ?? []
+    }
+
+    private static func match(_ rows: [KeptFields], start: Date) -> KeptFields? {
+        rows.first { abs($0.start.timeIntervalSince(start)) < 2 }
     }
 
     static func drainStats() -> [HealthIngestRecord] {
@@ -112,6 +210,7 @@ enum HealthIngestLoopCapture {
         )
         if notes.count > 40 { notes.removeFirst(notes.count - 40) }
         saveNotes(notes)
+        remember(KeptFields(note: notes[notes.count - 1]))
         var records = pendingProfiles()
         records.append(
             HealthIngestRecord(
@@ -323,6 +422,10 @@ enum HealthIngestLoopCapture {
     }
 
     private static func file(_ name: String) -> URL? {
+        if let directoryOverride {
+            try? FileManager.default.createDirectory(at: directoryOverride, withIntermediateDirectories: true)
+            return directoryOverride.appendingPathComponent(name)
+        }
         guard let base = try? FileManager.default.url(
             for: .applicationSupportDirectory,
             in: .userDomainMask,

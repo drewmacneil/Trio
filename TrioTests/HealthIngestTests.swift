@@ -293,10 +293,12 @@ import Testing
                 durationSeconds: 1800,
                 energyKcal: 120,
                 distanceMeters: 4000,
-                avgHeartRate: 140
+                avgHeartRate: 140,
+                workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
             )
         )
         #expect(keys(workout).contains("activity"))
+        #expect(keys(workout).contains("workoutActivityType"))
         #expect(keys(workout).contains("energyKcal"))
         #expect(keys(workout).contains("avgHeartRate"))
         #expect(!keys(workout).contains("activityType"))
@@ -308,7 +310,8 @@ import Testing
                 durationSeconds: 60,
                 energyKcal: nil,
                 distanceMeters: nil,
-                avgHeartRate: nil
+                avgHeartRate: nil,
+                workoutActivityType: Int(HKWorkoutActivityType.running.rawValue)
             ) == nil
         )
 
@@ -413,8 +416,12 @@ import Testing
             ),
             (
                 HealthIngestType.sleepStage,
-                HealthIngestHealthMapping.sleepPayload(hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue),
-                ["stage", "source"],
+                HealthIngestHealthMapping.sleepPayload(
+                    hkValue: HKCategoryValueSleepAnalysis.asleepCore.rawValue,
+                    sourceBundleIdentifier: "com.apple.health",
+                    productType: "Watch6,1"
+                ),
+                ["stage", "source", "sourceBundleIdentifier", "productType"],
                 ["sleepStage", "value"]
             )
         ]

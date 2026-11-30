@@ -260,7 +260,7 @@ struct HealthIngestDiabetesAdapter {
         request.relationshipKeyPathsForPrefetching = ["forecasts", "forecasts.forecastValues"]
         request.fetchBatchSize = 32
         return try await context.perform {
-            try context.fetch(request).compactMap { Self.loopRecord(from: $0) }
+            Self.loopRecords(from: try context.fetch(request))
         }
     }
 
@@ -713,11 +713,21 @@ struct HealthIngestDiabetesAdapter {
     /// Live upload and Core Data resend. There is no second serializer.
     /// `OrefDetermination` does not store minPredBG, minGuardBG, effectiveProfileId,
     /// or profileISF. Those come from the capture note or `loop-fields.json`.
-    static func loopRecord(from row: OrefDetermination) -> HealthIngestRecord? {
-        mapLoop(row)
+    /// The field file and the note ring are decoded once for the whole batch.
+    static func loopRecords(from rows: [OrefDetermination]) -> [HealthIngestRecord] {
+        let cache = HealthIngestLoopCapture.beginRead()
+        defer { HealthIngestLoopCapture.endRead() }
+        return rows.compactMap { mapLoop($0, cache: cache) }
     }
 
-    private static func mapLoop(_ row: OrefDetermination) -> HealthIngestRecord? {
+    static func loopRecord(from row: OrefDetermination) -> HealthIngestRecord? {
+        loopRecords(from: [row]).first
+    }
+
+    private static func mapLoop(
+        _ row: OrefDetermination,
+        cache: HealthIngestLoopCapture.FieldCache
+    ) -> HealthIngestRecord? {
         let start = row.deliverAt ?? row.timestamp
         guard let start else { return nil }
         let curves = ["iob", "cob", "zt", "uam"]
@@ -728,8 +738,8 @@ struct HealthIngestDiabetesAdapter {
                 .map { HealthIngestJSON.number(Double($0.value)) } ?? []
             predictions[name] = .array(values)
         }
-        let note = HealthIngestLoopCapture.lookup(start: start)
-        let kept = HealthIngestLoopCapture.keptFields(start: start)
+        let note = cache.note(matching: start)
+        let kept = cache.kept(matching: start)
         var determinationFields: [String: HealthIngestJSON?] = [
             "reason": row.reason.map { .string($0) } ?? .null,
             "iob": .decimal(row.iob),

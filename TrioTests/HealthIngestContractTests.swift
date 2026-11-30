@@ -340,20 +340,18 @@ import Testing
             maxSafeBasal: 3.5,
             iobLimitReached: false
         )
-        HealthIngestLoopCapture.storeNoteForTests(note)
-
         let stack = try await CoreDataStack.createForTests()
         let context = stack.newTaskContext()
-        let first = await context.perform { () -> HealthIngestRecord? in
-            let row = Self.loopRow(in: context, at: start, insulinSensitivity: 99)
-            return HealthIngestDiabetesAdapter.loopRecord(from: row)
-        }
-        HealthIngestLoopCapture.dropNotesForTests()
-        let resend = await context.perform { () -> HealthIngestRecord? in
-            let request = OrefDetermination.fetchRequest()
-            request.fetchLimit = 1
-            let row = try? context.fetch(request).first
-            return row.flatMap { HealthIngestDiabetesAdapter.loopRecord(from: $0) }
+        let (first, resend) = await context.perform { () -> (HealthIngestRecord?, HealthIngestRecord?) in
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.storeNoteForTests(note)
+                let row = Self.loopRow(in: context, at: start, insulinSensitivity: 99)
+                let first = HealthIngestDiabetesAdapter.loopRecord(from: row)
+                HealthIngestLoopCapture.dropNotesForTests()
+                let resend = HealthIngestDiabetesAdapter.loopRecord(from: row)
+                return (first, resend)
+            }
         }
         let firstRecord = try #require(first)
         let resendRecord = try #require(resend)
@@ -372,26 +370,29 @@ import Testing
         #expect((resendPayload["iobLimitReached"] as? NSNumber)?.boolValue == false)
 
         let stale = start.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 2) * 24 * 3600)
-        HealthIngestLoopCapture.storeNoteForTests(
-            HealthIngestLoopCapture.Note(
-                start: stale,
-                timeZone: HealthIngestTime.zoneIdentifier,
-                autosensRaw: nil,
-                effectiveProfileId: "old-profile",
-                effectivePayload: nil,
-                dynamicIsf: nil,
-                iobBreakdown: nil,
-                meal: nil,
-                determination: ["minPredBG": .number(70), "minGuardBG": .number(72)],
-                profileISF: 55,
-                maxSafeBasal: 2,
-                iobLimitReached: true
-            )
-        )
-        HealthIngestLoopCapture.dropNotesForTests()
         let omitted = await context.perform { () -> HealthIngestRecord? in
-            let row = Self.loopRow(in: context, at: stale, insulinSensitivity: 99)
-            return HealthIngestDiabetesAdapter.loopRecord(from: row)
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.storeNoteForTests(
+                    HealthIngestLoopCapture.Note(
+                        start: stale,
+                        timeZone: HealthIngestTime.zoneIdentifier,
+                        autosensRaw: nil,
+                        effectiveProfileId: "old-profile",
+                        effectivePayload: nil,
+                        dynamicIsf: nil,
+                        iobBreakdown: nil,
+                        meal: nil,
+                        determination: ["minPredBG": .number(70), "minGuardBG": .number(72)],
+                        profileISF: 55,
+                        maxSafeBasal: 2,
+                        iobLimitReached: true
+                    )
+                )
+                HealthIngestLoopCapture.dropNotesForTests()
+                let row = Self.loopRow(in: context, at: stale, insulinSensitivity: 99)
+                return HealthIngestDiabetesAdapter.loopRecord(from: row)
+            }
         }
         let omittedRecord = try #require(omitted)
         let omittedPayload = try json(omittedRecord.payload)
@@ -401,6 +402,86 @@ import Testing
             #expect(!wire.contains("\"\(key)\":null"))
         }
         #expect(omittedPayload["isf"] != nil)
+    }
+
+    @Test func loopBatchLoadsTheFieldFileOnce() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("loop-batch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let base = Date(timeIntervalSince1970: floor(Date().timeIntervalSince1970) - 7200)
+        let seededCount = 8
+        let notedCount = 4
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let total = seededCount + notedCount
+        let records = await context.perform {
+            HealthIngestLoopCapture.isolatedForTests { () -> [HealthIngestRecord] in
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.replaceKeptForTests((0 ..< seededCount).map { index in
+                    HealthIngestLoopCapture.KeptFields(
+                        start: base.addingTimeInterval(Double(index) * 300),
+                        effectiveProfileId: "seed-\(index)",
+                        profileISF: 40
+                    )
+                })
+                HealthIngestLoopCapture.replaceNotesForTests((0 ..< notedCount).map { index in
+                    HealthIngestLoopCapture.Note(
+                        start: base.addingTimeInterval(Double(seededCount + index) * 300),
+                        timeZone: HealthIngestTime.zoneIdentifier,
+                        autosensRaw: nil,
+                        effectiveProfileId: "note-\(index)",
+                        effectivePayload: nil,
+                        dynamicIsf: nil,
+                        iobBreakdown: nil,
+                        meal: nil,
+                        determination: ["minPredBG": .number(80)],
+                        profileISF: 41,
+                        maxSafeBasal: nil,
+                        iobLimitReached: false
+                    )
+                })
+                let rows = (0 ..< total).map { index in
+                    Self.loopRow(
+                        in: context,
+                        at: base.addingTimeInterval(Double(index) * 300),
+                        insulinSensitivity: 99
+                    )
+                }
+                HealthIngestLoopCapture.resetLoadCountsForTests()
+                return HealthIngestDiabetesAdapter.loopRecords(from: rows)
+            }
+        }
+        #expect(records.count == total)
+        #expect(HealthIngestLoopCapture.fieldFileLoadsForTests == 1)
+        #expect(HealthIngestLoopCapture.noteRingLoadsForTests == 1)
+        #expect(HealthIngestLoopCapture.fieldFileWritesForTests == 1)
+        let payloads = try records.map { try json($0.payload) }
+        for index in 0 ..< seededCount {
+            #expect(payloads.contains { $0["effectiveProfileId"] as? String == "seed-\(index)" })
+        }
+        for index in 0 ..< notedCount {
+            #expect(payloads.contains { $0["effectiveProfileId"] as? String == "note-\(index)" })
+        }
+    }
+
+    @Test func keptFieldFileDropsRowsPastTheCapAndTheRetentionWindow() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let recent = (0 ..< 5).map { index in
+            HealthIngestLoopCapture.KeptFields(
+                start: now.addingTimeInterval(Double(-index) * 3600),
+                effectiveProfileId: "\(index)"
+            )
+        }
+        let expired = HealthIngestLoopCapture.KeptFields(
+            start: now.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 5) * 24 * 3600),
+            effectiveProfileId: "old"
+        )
+        let kept = HealthIngestLoopCapture.trimmed([expired] + recent, now: now, cap: 3)
+        #expect(kept.count == 3)
+        #expect(Set(kept.map(\.effectiveProfileId)) == ["0", "1", "2"])
     }
 
     private static func loopRow(in context: NSManagedObjectContext, at start: Date, insulinSensitivity: Double) -> OrefDetermination {

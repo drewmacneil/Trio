@@ -47,14 +47,34 @@ enum HealthIngestLoopCapture {
         var maxSafeBasal: Double?
         var iobLimitReached: Bool?
 
+        init(
+            start: Date,
+            minPredBG: Double? = nil,
+            minGuardBG: Double? = nil,
+            effectiveProfileId: String? = nil,
+            profileISF: Double? = nil,
+            maxSafeBasal: Double? = nil,
+            iobLimitReached: Bool? = nil
+        ) {
+            self.start = start
+            self.minPredBG = minPredBG
+            self.minGuardBG = minGuardBG
+            self.effectiveProfileId = effectiveProfileId
+            self.profileISF = profileISF
+            self.maxSafeBasal = maxSafeBasal
+            self.iobLimitReached = iobLimitReached
+        }
+
         init(note: Note) {
-            start = note.start
-            minPredBG = Self.number(note.determination, "minPredBG")
-            minGuardBG = Self.number(note.determination, "minGuardBG")
-            effectiveProfileId = note.effectiveProfileId
-            profileISF = note.profileISF
-            maxSafeBasal = note.maxSafeBasal
-            iobLimitReached = note.iobLimitReached
+            self.init(
+                start: note.start,
+                minPredBG: Self.number(note.determination, "minPredBG"),
+                minGuardBG: Self.number(note.determination, "minGuardBG"),
+                effectiveProfileId: note.effectiveProfileId,
+                profileISF: note.profileISF,
+                maxSafeBasal: note.maxSafeBasal,
+                iobLimitReached: note.iobLimitReached
+            )
         }
 
         private static func number(_ fields: [String: HealthIngestJSON]?, _ key: String) -> Double? {
@@ -103,16 +123,107 @@ enum HealthIngestLoopCapture {
         notes().first { abs($0.start.timeIntervalSince(start)) < 2 }
     }
 
-    /// The note ring, or the field file once that ring has dropped the loop.
-    /// A note still in the ring is copied into the file so the next resend
-    /// keeps the typed fields. A loop older than `retentionDays` is not written.
-    static func keptFields(start: Date) -> KeptFields? {
-        let stored = loadKept()
-        if let found = match(stored, start: start) { return found }
-        guard let note = lookup(start: start) else { return nil }
-        let kept = KeptFields(note: note)
-        remember(kept)
-        return kept
+    /// One decode of the field file and the note ring, shared by every row in
+    /// a Core Data read. A note that is not in the file yet is copied in memory
+    /// and written once when the read ends.
+    final class FieldCache {
+        private var buckets: [Int: [KeptFields]]
+        private let notes: [Note]
+        fileprivate var dirty = false
+
+        fileprivate init(rows: [KeptFields], notes: [Note]) {
+            var buckets: [Int: [KeptFields]] = [:]
+            buckets.reserveCapacity(rows.count)
+            for row in rows {
+                buckets[Self.second(row.start), default: []].append(row)
+            }
+            self.buckets = buckets
+            self.notes = notes
+        }
+
+        func note(matching start: Date) -> Note? {
+            notes.first { abs($0.start.timeIntervalSince(start)) < 2 }
+        }
+
+        func kept(matching start: Date) -> KeptFields? {
+            HealthIngestLoopCapture.keptLock.lock()
+            defer { HealthIngestLoopCapture.keptLock.unlock() }
+            if let found = closest(start) { return found }
+            guard let note = note(matching: start) else { return nil }
+            let kept = KeptFields(note: note)
+            if kept.start >= HealthIngestLoopCapture.cutoff {
+                insert(kept)
+                dirty = true
+            }
+            return kept
+        }
+
+        fileprivate func replace(_ kept: KeptFields) {
+            remove(near: kept.start)
+            insert(kept)
+            dirty = true
+        }
+
+        fileprivate func rows() -> [KeptFields] {
+            buckets.values.flatMap { $0 }
+        }
+
+        private func closest(_ start: Date) -> KeptFields? {
+            let key = Self.second(start)
+            var best: KeptFields?
+            var bestDelta = 2.0
+            for probe in (key - 3) ... (key + 3) {
+                for row in buckets[probe] ?? [] {
+                    let delta = abs(row.start.timeIntervalSince(start))
+                    if delta < bestDelta {
+                        best = row
+                        bestDelta = delta
+                    }
+                }
+            }
+            return best
+        }
+
+        private func insert(_ kept: KeptFields) {
+            buckets[Self.second(kept.start), default: []].append(kept)
+        }
+
+        private func remove(near start: Date) {
+            let key = Self.second(start)
+            for probe in (key - 3) ... (key + 3) {
+                buckets[probe]?.removeAll { abs($0.start.timeIntervalSince(start)) < 2 }
+            }
+        }
+
+        private static func second(_ date: Date) -> Int {
+            Int(date.timeIntervalSince1970.rounded())
+        }
+    }
+
+    /// Loads the field file and the note ring once. `endRead` writes at most once.
+    static func beginRead() -> FieldCache {
+        isolation.lock()
+        defer { isolation.unlock() }
+        keptLock.lock()
+        defer { keptLock.unlock() }
+        fieldFileLoads += 1
+        noteRingLoads += 1
+        let rows = load("loop-fields.json") ?? [KeptFields]()
+        let cache = FieldCache(rows: rows, notes: notes())
+        openCache = cache
+        return cache
+    }
+
+    static func endRead() {
+        isolation.lock()
+        defer { isolation.unlock() }
+        keptLock.lock()
+        defer { keptLock.unlock() }
+        guard let cache = openCache else { return }
+        openCache = nil
+        guard cache.dirty else { return }
+        fieldFileWrites += 1
+        save(trimmed(cache.rows()), name: "loop-fields.json")
     }
 
     /// Test seam. Saves one note and the same field file `store` writes.
@@ -121,42 +232,98 @@ enum HealthIngestLoopCapture {
         remember(KeptFields(note: note))
     }
 
+    /// Test seam. Replaces the note ring and does not touch the field file.
+    static func replaceNotesForTests(_ notes: [Note]) {
+        saveNotes(notes)
+    }
+
+    /// Test seam. Replaces the field file in one write.
+    static func replaceKeptForTests(_ rows: [KeptFields]) {
+        isolation.lock()
+        defer { isolation.unlock() }
+        keptLock.lock()
+        defer { keptLock.unlock() }
+        save(trimmed(rows), name: "loop-fields.json")
+    }
+
+    /// Holds the capture directory so another test cannot point it elsewhere
+    /// until `body` returns.
+    static func isolatedForTests<T>(_ body: () throws -> T) rethrows -> T {
+        isolation.lock()
+        defer { isolation.unlock() }
+        return try body()
+    }
+
     /// Test seam. Drops the note ring and leaves the field file in place.
     static func dropNotesForTests() {
         saveNotes([])
     }
 
+    static func resetLoadCountsForTests() {
+        keptLock.lock()
+        fieldFileLoads = 0
+        noteRingLoads = 0
+        fieldFileWrites = 0
+        keptLock.unlock()
+    }
+
+    static var fieldFileLoadsForTests: Int { fieldFileLoads }
+    static var noteRingLoadsForTests: Int { noteRingLoads }
+    static var fieldFileWritesForTests: Int { fieldFileWrites }
+
     /// How long a resend can still see the typed loop fields. Matches the
     /// Core Data rewind. Older stored determinations omit the keys.
     static let retentionDays = 90
 
+    /// Hard cap beside the date prune. A 5-minute loop for 90 days is about
+    /// 26,000 rows; this leaves headroom and drops the oldest past that.
+    static let rowCap = 30_000
+
+    static func trimmed(_ rows: [KeptFields], now: Date = Date(), cap: Int = rowCap) -> [KeptFields] {
+        let limit = now.addingTimeInterval(-Double(retentionDays) * 24 * 3600)
+        var kept = rows.filter { $0.start >= limit }
+        if kept.count > cap {
+            kept.sort { $0.start < $1.start }
+            kept.removeFirst(kept.count - cap)
+        }
+        return kept
+    }
+
     private static let keptLock = NSLock()
+    /// Recursive so a test can hold the capture directory across a batch while
+    /// the batch itself locks it again. Another test's directory change waits.
+    private static let isolation = NSRecursiveLock()
+    private static var openCache: FieldCache?
     private static var directoryOverride: URL?
+    private static var fieldFileLoads = 0
+    private static var noteRingLoads = 0
+    private static var fieldFileWrites = 0
+    private static var cutoff: Date { Date().addingTimeInterval(-Double(retentionDays) * 24 * 3600) }
 
     static func useTestDirectory(_ url: URL?) {
+        isolation.lock()
+        defer { isolation.unlock() }
+        keptLock.lock()
         directoryOverride = url
+        openCache = nil
+        keptLock.unlock()
     }
 
     private static func remember(_ kept: KeptFields) {
-        let cutoff = Date().addingTimeInterval(-Double(retentionDays) * 24 * 3600)
         guard kept.start >= cutoff else { return }
+        isolation.lock()
+        defer { isolation.unlock() }
         keptLock.lock()
         defer { keptLock.unlock() }
+        if let cache = openCache {
+            cache.replace(kept)
+            return
+        }
         var rows = (load("loop-fields.json") ?? [KeptFields]()).filter {
-            $0.start >= cutoff && abs($0.start.timeIntervalSince(kept.start)) >= 2
+            abs($0.start.timeIntervalSince(kept.start)) >= 2
         }
         rows.append(kept)
-        save(rows, name: "loop-fields.json")
-    }
-
-    private static func loadKept() -> [KeptFields] {
-        keptLock.lock()
-        defer { keptLock.unlock() }
-        return load("loop-fields.json") ?? []
-    }
-
-    private static func match(_ rows: [KeptFields], start: Date) -> KeptFields? {
-        rows.first { abs($0.start.timeIntervalSince(start)) < 2 }
+        save(trimmed(rows), name: "loop-fields.json")
     }
 
     static func drainStats() -> [HealthIngestRecord] {
@@ -422,6 +589,8 @@ enum HealthIngestLoopCapture {
     }
 
     private static func file(_ name: String) -> URL? {
+        isolation.lock()
+        defer { isolation.unlock() }
         if let directoryOverride {
             try? FileManager.default.createDirectory(at: directoryOverride, withIntermediateDirectories: true)
             return directoryOverride.appendingPathComponent(name)

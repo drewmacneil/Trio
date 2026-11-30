@@ -184,6 +184,8 @@ struct HealthIngestRejectLog: Codable, Equatable {
 struct HealthIngestPersistedStatus: Codable, Equatable {
     var lastSuccess: Date?
     var lastError: String?
+    /// Absent in status files written before the typed failure kind.
+    var failureKind: HealthIngestFailureKind?
 }
 
 /// On-disk queue, uploaded-id log, and HealthKit anchors. Writes are atomic and survive relaunch.

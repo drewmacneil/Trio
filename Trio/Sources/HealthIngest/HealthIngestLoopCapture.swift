@@ -13,6 +13,12 @@ enum HealthIngestLoopCapture {
         var iobBreakdown: HealthIngestJSON?
         var meal: HealthIngestJSON?
         var determination: [String: HealthIngestJSON]?
+        /// ISF from the effective profile schedule at the loop time. Not the dynamic ISF.
+        var profileISF: Double?
+        /// `TempBasalFunctions.getMaxSafeBasalRate` for this profile. Logging only.
+        var maxSafeBasal: Double?
+        /// True when the engine clamped insulin because IOB was over max IOB. Logging only.
+        var iobLimitReached: Bool?
     }
 
     struct Stat: Codable {
@@ -98,7 +104,10 @@ enum HealthIngestLoopCapture {
                 dynamicIsf: dynamicIsf(variables),
                 iobBreakdown: current.map(breakdown),
                 meal: meal.map(mealPayload),
-                determination: extraDetermination(determination)
+                determination: extraDetermination(determination),
+                profileISF: profileISF(profile, at: determination.deliverAt ?? at),
+                maxSafeBasal: maxSafeBasal(profile),
+                iobLimitReached: determination.iobLimitReached
             )
         )
         if notes.count > 40 { notes.removeFirst(notes.count - 40) }
@@ -166,6 +175,20 @@ enum HealthIngestLoopCapture {
             ])
         }
         return fields
+    }
+
+    /// Schedule ISF at `at`. Empty schedules stay nil. The single `sens` fallback is not used:
+    /// that value can be a dynamic ISF, and this field is the profile schedule.
+    private static func profileISF(_ profile: Profile, at: Date) -> Double? {
+        guard let value = profile.isfProfile?.sensitivity(for: at) else { return nil }
+        let number = NSDecimalNumber(decimal: value).doubleValue
+        return number.isFinite ? number : nil
+    }
+
+    private static func maxSafeBasal(_ profile: Profile) -> Double? {
+        guard let value = try? TempBasalFunctions.getMaxSafeBasalRate(profile: profile) else { return nil }
+        let number = NSDecimalNumber(decimal: value).doubleValue
+        return number.isFinite ? number : nil
     }
 
     private static func effectivePayload(_ profile: Profile) -> HealthIngestJSON {

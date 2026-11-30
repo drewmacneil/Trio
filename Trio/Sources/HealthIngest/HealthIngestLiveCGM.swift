@@ -9,6 +9,8 @@ struct HealthIngestCGMSnapshot: Equatable {
     var readingAt: Date?
     var trendRateMgdlPerMin: Double?
     var algorithmState: String?
+    /// Kind from the typed algorithm state. The display string in `algorithmState` is not used to choose it.
+    var algorithmKind: String? = nil
     var glucoseIsReliable: Bool
     var suspectedSessionEndAt: Date?
     /// Glucose on the live reading when the snapshot was taken, mg/dL.
@@ -80,6 +82,10 @@ enum HealthIngestLiveCGM {
             readingAt: state.latestReadingTimestamp,
             trendRateMgdlPerMin: reading?.trend,
             algorithmState: reading.map { $0.algorithmState.description },
+            algorithmKind: reading.flatMap { sample in
+                guard case let .known(state) = sample.algorithmState else { return nil }
+                return HealthIngestCGM.kind(algorithm: state)
+            },
             glucoseIsReliable: reading?.hasReliableGlucose == true,
             suspectedSessionEndAt: state.suspectedSessionEndAt,
             sensorGlucoseMgdl: reading?.glucose.map { Double($0) },
@@ -96,7 +102,7 @@ enum HealthIngestLiveCGM {
                     sensor: sensor,
                     activatedAt: record.activatedAt,
                     endedAt: record.endedAt,
-                    endReason: endReason(recorded: record.endReason.rawValue, failureMessage: record.failureMessage),
+                    endReason: endReason(recorded: record.endReason.rawValue),
                     failureMessage: record.failureMessage
                 )
             }
@@ -187,15 +193,13 @@ enum HealthIngestLiveCGM {
         }
     }
 
-    static func endReason(recorded: String, failureMessage: String?) -> String {
-        let text = (failureMessage ?? "").lowercased()
-        if text.contains("fail") { return "failed" }
-        if text.contains("expir") || text.contains("sessionended") { return "expired" }
+    /// G7 `EndReason` is only `replaced` or `deleted`. A failure message does not change it.
+    /// Failed and expired sessions are algorithm-state events, not this field.
+    static func endReason(recorded: String) -> String {
         switch recorded {
         case "deleted": return "deleted"
-        case "expired": return "expired"
-        case "failed": return "failed"
-        default: return "replaced"
+        case "replaced": return "replaced"
+        default: return recorded
         }
     }
 
@@ -251,7 +255,7 @@ enum HealthIngestLiveCGM {
             if state != store.lastAlgorithm || sensor != store.lastAlgorithmSensor {
                 store.lastAlgorithm = state
                 store.lastAlgorithmSensor = sensor
-                let kind = HealthIngestCGM.issueKind(code: state, fatal: false)
+                let kind = snapshot.algorithmKind ?? "other"
                 if kind == "warmup_start" {
                     store.sawWarmup = true
                     store.sawWarmupSensor = sensor

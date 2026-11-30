@@ -6,6 +6,13 @@ import Swinject
     import AlarmKit
 #endif
 
+struct MealTimeReminderSchedule: Equatable {
+    var timerStartAt: Date
+    var scheduledFireAt: Date
+    /// `userNotification` or `alarmKit`. Known only after the schedule path is chosen.
+    var alarmPath: String
+}
+
 struct PendingMealTimeReminder: Equatable, Codable {
     var fireDate: Date
     var carbs: Decimal
@@ -18,8 +25,13 @@ struct PendingMealTimeReminder: Equatable, Codable {
 protocol MealTimeReminderService: AnyObject {
     func requestAuthorization() async
 
-    /// Schedules the reminder `after` from now.
-    @discardableResult func scheduleEatReminder(after leadTime: TimeInterval, carbs: Decimal, bolusAmount: Decimal) async -> Bool
+    /// Schedules the reminder `after` from now. `reminderID` is the logging id carried by the AlarmKit stop intent.
+    @discardableResult func scheduleEatReminder(
+        after leadTime: TimeInterval,
+        carbs: Decimal,
+        bolusAmount: Decimal,
+        reminderID: UUID?
+    ) async -> MealTimeReminderSchedule?
 
     @MainActor func cancelPendingReminders()
 
@@ -61,22 +73,35 @@ protocol MealTimeReminderService: AnyObject {
     @discardableResult func scheduleEatReminder(
         after leadTime: TimeInterval,
         carbs: Decimal,
-        bolusAmount: Decimal
-    ) async -> Bool {
-        guard leadTime > 0 else { return false }
+        bolusAmount: Decimal,
+        reminderID: UUID?
+    ) async -> MealTimeReminderSchedule? {
+        guard leadTime > 0 else { return nil }
 
         await cancelPendingReminders()
 
+        let timerStartAt = Date()
+        let fireDate = timerStartAt.addingTimeInterval(leadTime)
+
         #if canImport(AlarmKit)
             if #available(iOS 26.0, *) {
-                if let alarmID = await scheduleAlarm(leadTime: leadTime, carbs: carbs, bolusAmount: bolusAmount) {
+                if let alarmID = await scheduleAlarm(
+                    leadTime: leadTime,
+                    carbs: carbs,
+                    bolusAmount: bolusAmount,
+                    reminderID: reminderID
+                ) {
                     await setPendingReminder(PendingMealTimeReminder(
-                        fireDate: Date().addingTimeInterval(leadTime),
+                        fireDate: fireDate,
                         carbs: carbs,
                         bolusAmount: bolusAmount,
                         alarmID: alarmID
                     ))
-                    return true
+                    return MealTimeReminderSchedule(
+                        timerStartAt: timerStartAt,
+                        scheduledFireAt: fireDate,
+                        alarmPath: HealthIngestMealReminder.pathAlarmKit
+                    )
                 }
                 // Fall through to a LoopKit alert so the user still gets told when to eat.
             }
@@ -84,12 +109,16 @@ protocol MealTimeReminderService: AnyObject {
 
         issueEatAlert(leadTime: leadTime, carbs: carbs, bolusAmount: bolusAmount)
         await setPendingReminder(PendingMealTimeReminder(
-            fireDate: Date().addingTimeInterval(leadTime),
+            fireDate: fireDate,
             carbs: carbs,
             bolusAmount: bolusAmount,
             alarmID: nil
         ))
-        return true
+        return MealTimeReminderSchedule(
+            timerStartAt: timerStartAt,
+            scheduledFireAt: fireDate,
+            alarmPath: HealthIngestMealReminder.pathUserNotification
+        )
     }
 
     @MainActor func cancelPendingReminders() {
@@ -139,6 +168,7 @@ protocol MealTimeReminderService: AnyObject {
             guard !Task.isCancelled else { return }
             await MainActor.run {
                 guard let self, self.pendingReminder == reminder else { return }
+                HealthIngestMealReminder.noteFireElapsed()
                 self.setPendingReminder(nil)
             }
         }
@@ -175,7 +205,8 @@ protocol MealTimeReminderService: AnyObject {
         @available(iOS 26.0, *) private func scheduleAlarm(
             leadTime: TimeInterval,
             carbs: Decimal,
-            bolusAmount: Decimal
+            bolusAmount: Decimal,
+            reminderID: UUID?
         ) async -> UUID? {
             let manager = AlarmManager.shared
 
@@ -205,6 +236,7 @@ protocol MealTimeReminderService: AnyObject {
             let configuration = AlarmManager.AlarmConfiguration.timer(
                 duration: leadTime,
                 attributes: attributes,
+                stopIntent: reminderID.map { MealTimeReminderEatNowIntent(reminderID: $0.uuidString) },
                 sound: .default
             )
 

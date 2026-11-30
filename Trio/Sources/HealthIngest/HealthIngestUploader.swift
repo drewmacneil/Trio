@@ -41,7 +41,8 @@ enum HealthIngestMappingUpgrade {
         6: Step(resetHealthKit: true, rewindCoreDataDays: 90),
         7: Step(resetHealthKit: false, rewindCoreDataDays: 90),
         8: Step(resetHealthKit: false, rewindCoreDataDays: 90),
-        9: Step(resetHealthKit: false, rewindCoreDataDays: 90)
+        9: Step(resetHealthKit: false, rewindCoreDataDays: 90),
+        10: Step(resetHealthKit: true, rewindCoreDataDays: 90)
     ]
 
     /// Used when the range N+1...M contains a version with no step.
@@ -349,6 +350,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     private var storedPreferences = HealthIngestPreferences.initial
     private var lastSuccess: Date?
     private var lastError: String?
+    private var failureKind: HealthIngestFailureKind?
     private var backfillSince: Date?
     private var backfillRunning = false
     private var consecutiveFailures = 0
@@ -930,6 +932,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         } catch {
             stateLock.lock()
             lastError = HealthIngestStatus.queueOpenError
+            failureKind = .queueOpen
             stateLock.unlock()
             publishSnapshot(depth: 0, priorityDepth: 0)
             warning(.healthKit, "Health Ingest queue failed to open", error: error)
@@ -993,6 +996,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         stateLock.lock()
         lastSuccess = persisted.lastSuccess
         lastError = persisted.lastError
+        failureKind = persisted.failureKind
         diabetesResume = disk.loadDiabetesResume()
         historicalResume = disk.loadHistoricalResume()
         historicalUntil = disk.loadHistoricalUntil()
@@ -1162,7 +1166,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
 
         let budget = currentBudget()
         var oversized = 0
-        var errors: [String] = []
+        var errors: [HealthIngestFailure] = []
 
         func enqueuePage(_ records: [HealthIngestRecord], fromBackfill: Bool = false) async {
             let added = await queue.enqueue(records, fromBackfill: fromBackfill)
@@ -1265,7 +1269,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             }
         }
         var attemptedHealthRead = false
-        var healthReadMessages: [String] = []
+        var healthReadMessages: [HealthIngestFailure] = []
         // A failed Trio flush used to skip this whole section, so the day counter
         // sat on "Reading Health samples" while nothing was read. HealthKit still
         // pauses at the lane's high water, and a locked phone still returns the
@@ -1292,7 +1296,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                     )
                 )
             }
-            let locked = healthReadMessages.contains(where: HealthIngestStatus.isPausedUntilUnlock)
+            let locked = healthReadMessages.contains(where: { $0.kind == .paused })
             if !Task.isCancelled, !locked {
                 healthReadMessages.append(
                     contentsOf: await health.incremental(
@@ -1317,10 +1321,10 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             sentAny = sentAny || flush.sentAny
             failed = failed || flush.failed
         }
-        applyHealthReadResult(attempted: attemptedHealthRead, messages: healthReadMessages)
-        let readProblem = errors.first { !HealthIngestStatus.isPausedUntilUnlock($0) }
+        applyHealthReadResult(attempted: attemptedHealthRead, failures: healthReadMessages)
+        let readProblem = errors.first { $0.kind != .paused }
         if let readProblem {
-            setLastError(readProblem)
+            setFailure(readProblem)
             if !failed { consecutiveFailures += 1 }
         }
         if sentAny {
@@ -1331,7 +1335,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         }
         if oversized > 0 {
             let message = HealthIngestStatus.oversizedError
-            setLastError(message)
+            setFailure(HealthIngestFailure(kind: .oversized, message: message))
             warning(.healthKit, "Health Ingest \(message)")
         }
         setHealthKitReadHappened(attemptedHealthRead)
@@ -1341,7 +1345,13 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         let priorityDepth = await queue.priorityDepth()
         let backfillDepth = await queue.backfillDepth()
         publishSnapshot(depth: depth, priorityDepth: priorityDepth, backfillDepth: backfillDepth)
-        disk.saveStatus(HealthIngestPersistedStatus(lastSuccess: lockedSuccess(), lastError: lockedError()))
+        disk.saveStatus(
+            HealthIngestPersistedStatus(
+                lastSuccess: lockedSuccess(),
+                lastError: lockedError(),
+                failureKind: lockedFailureKind()
+            )
+        )
     }
 
     /// Returns true when the batch should stop the send loop and back off.
@@ -1370,7 +1380,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             if let encoded { compressed = HealthIngestWire.gzipIfWorthwhile(encoded) }
         }
         guard let raw = encoded else {
-            setLastError(HealthIngestStatus.encodeError)
+            setFailure(HealthIngestFailure(kind: .encode, message: HealthIngestStatus.encodeError))
             return true
         }
         let background = HealthIngestBackgroundTask()
@@ -1386,21 +1396,21 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             )
             if code == 403 {
                 noteUpload(.http(code: code, at: Date()))
-                setLastError(HealthIngestStatus.deviceIdRejectedError)
+                setFailure(HealthIngestFailure(kind: .deviceRejected, message: HealthIngestStatus.deviceIdRejectedError))
                 _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
                 consecutiveFailures += 1
                 return true
             }
             if code == 401 {
                 noteUpload(.tokenRejected(at: Date()))
-                setLastError(HealthIngestStatus.tokenRejectedError)
+                setFailure(HealthIngestFailure(kind: .tokenRejected, message: HealthIngestStatus.tokenRejectedError))
                 _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
                 consecutiveFailures += 1
                 return true
             }
             guard code == 200 else {
                 noteUpload(.http(code: code, at: Date()))
-                setLastError("The server returned HTTP \(code).")
+                setFailure(HealthIngestFailure(kind: .http, message: "The server returned HTTP \(code)."))
                 _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
                 consecutiveFailures += 1
                 return true
@@ -1410,27 +1420,27 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             noteAcceptedRows(HealthIngestAck.acceptedRowCount(acks))
             if let reject = await queue.resolve(batch: batch, acks: acks, transportFailed: false) {
                 let message = "A record was rejected: \(String(reject.prefix(180)))"
-                setLastError(message)
+                setFailure(HealthIngestFailure(kind: .recordRejected, message: message))
                 warning(.healthKit, "Health Ingest \(message)")
             } else {
-                setLastError(nil)
+                setFailure(nil)
             }
             return false
         } catch let error as HealthIngestWireError where error == .unrecognizedResponse {
-            setLastError(HealthIngestStatus.unreadableResponseError)
+            setFailure(HealthIngestFailure(kind: .unreadableResponse, message: HealthIngestStatus.unreadableResponseError))
             _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
             consecutiveFailures += 1
             return true
         } catch let error as URLError where error.code == .timedOut {
             noteUpload(.timedOut(at: Date()))
-            setLastError(Self.networkMessage(error))
+            setFailure(HealthIngestFailure(kind: .unreachable, message: Self.networkMessage(error)))
             _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
             consecutiveFailures += 1
             warning(.healthKit, "Health Ingest upload failed: \(Self.networkMessage(error))")
             return true
         } catch {
             noteUpload(.unreachable(at: Date()))
-            setLastError(Self.networkMessage(error))
+            setFailure(HealthIngestFailure(kind: .unreachable, message: Self.networkMessage(error)))
             _ = await queue.resolve(batch: batch, acks: [], transportFailed: true)
             consecutiveFailures += 1
             warning(.healthKit, "Health Ingest upload failed: \(Self.networkMessage(error))")
@@ -1447,13 +1457,13 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     func runScheduledDiabetesPass(
         now: Date,
         chunk: TimeInterval,
-        read: (HealthIngestDiabetesSchedule.Read) async -> (records: [HealthIngestRecord], errors: [String]),
+        read: (HealthIngestDiabetesSchedule.Read) async -> (records: [HealthIngestRecord], errors: [HealthIngestFailure]),
         onHealthKitBackfill: (Date) -> Void,
         enqueue: ([HealthIngestRecord]) async -> Void,
         beforeStoredHistory: ((HealthIngestDiabetesSchedule.Read) async -> Bool)? = nil
-    ) async -> [String] {
+    ) async -> [HealthIngestFailure] {
         let plan = takeDiabetesPlan(now: now, chunk: chunk)
-        var errors: [String] = []
+        var errors: [HealthIngestFailure] = []
         var completed = true
         var didReadHealthKitBackfill = false
         for (index, spec) in plan.reads.enumerated() {
@@ -1589,26 +1599,31 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         stateLock.unlock()
     }
 
-    private func setLastError(_ message: String?) {
+    private func setFailure(_ failure: HealthIngestFailure?) {
         stateLock.lock()
-        lastError = message
+        lastError = failure?.message
+        failureKind = failure?.kind
         stateLock.unlock()
     }
 
     /// A locked-device HealthKit failure is the pause line, not a red error.
     /// A later read that is not locked clears that line. Other errors stay.
-    func applyHealthReadResult(attempted: Bool, messages: [String]) {
-        let real = messages.filter { !HealthIngestStatus.isPausedUntilUnlock($0) }
-        let paused = messages.contains(where: HealthIngestStatus.isPausedUntilUnlock)
+    /// The display sentence is stored and shown. It is not used to choose the kind.
+    func applyHealthReadResult(attempted: Bool, failures: [HealthIngestFailure]) {
+        let real = failures.filter { $0.kind != .paused }
+        let paused = failures.contains { $0.kind == .paused }
         stateLock.lock()
-        if let message = real.first {
-            lastError = message
+        if let failure = real.first {
+            lastError = failure.message
+            failureKind = failure.kind
         } else if paused {
-            if lastError == nil || HealthIngestStatus.isPausedUntilUnlock(lastError) {
+            if lastError == nil || failureKind == .paused {
                 lastError = HealthIngestStatus.pausedUntilUnlock
+                failureKind = .paused
             }
-        } else if attempted, HealthIngestStatus.isPausedUntilUnlock(lastError) {
+        } else if attempted, failureKind == .paused {
             lastError = nil
+            failureKind = nil
         }
         stateLock.unlock()
     }
@@ -1665,6 +1680,12 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return lastError
+    }
+
+    private func lockedFailureKind() -> HealthIngestFailureKind? {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return failureKind
     }
 
     /// Server-accepted rows for the pass that is running now. Queued and duplicate rows are not included.
@@ -1825,7 +1846,6 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         let start = backfillWindowStart
         let rows = backfillRowsSent
         let resume = diabetesResume
-        let error = lastError
         let readHealth = healthKitReadOnLastPass
         stateLock.unlock()
         guard running, days > 0, let start else { return nil }
@@ -1837,7 +1857,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             days: days,
             rowsSent: rows,
             phase: HealthIngestBackfillPhase.label(
-                uploadsFailing: HealthIngestBackfillPhase.uploadsAreFailing(lastError: error),
+                uploadsFailing: HealthIngestBackfillPhase.uploadsAreFailing(kind: lockedFailureKind()),
                 healthKitReadHappened: readHealth
             )
         )
@@ -1864,6 +1884,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         return HealthIngestStatus(
             lastSuccess: lockedSuccess(),
             lastError: lockedError(),
+            failureKind: lockedFailureKind(),
             queueDepth: depth,
             priorityDepth: priorityDepth,
             backfillDepth: backfillDepth,

@@ -13,7 +13,7 @@ enum HealthIngestGlucose {
 
 struct HealthIngestReadResult {
     var records: [HealthIngestRecord] = []
-    var errors: [String] = []
+    var errors: [HealthIngestFailure] = []
     /// Record ids currently in storage, only for types that were scanned. An empty set means none remain.
     var liveIDs: [String: Set<String>] = [:]
 }
@@ -105,7 +105,7 @@ struct HealthIngestDiabetesAdapter {
         do {
             result.records.append(contentsOf: try await body())
         } catch {
-            result.errors.append("Could not read \(label)")
+            result.errors.append(HealthIngestFailure(kind: .read, message: "Could not read \(label)"))
             warning(.healthKit, "Health Ingest \(label) read failed", error: error)
         }
     }
@@ -457,6 +457,12 @@ struct HealthIngestDiabetesAdapter {
         return record(type: HealthIngestType.pumpEvent, id: sourceID, start: start, end: nil, payload: payload)
     }
 
+    /// SMB with no phone, watch, or remote link is `automatic`. Other unlinked boluses omit the field.
+    static func bolusSource(linked: String?, isSMB: Bool) -> String? {
+        if let linked { return linked }
+        return isSMB ? "automatic" : nil
+    }
+
     private static func mapBolus(_ event: PumpEventStored, sourceID: String, start: Date) -> HealthIngestRecord {
         let bolus = event.bolus
         let smb = bolus?.isSMB ?? false
@@ -470,7 +476,7 @@ struct HealthIngestDiabetesAdapter {
             programmedUnits: bolus?.programmedAmount?.doubleValue,
             at: start
         )
-        let bolusSource = link?.source ?? ((bolus?.isSMB == true) ? "automatic" : nil)
+        let bolusSource = Self.bolusSource(linked: link?.source, isSMB: bolus?.isSMB == true)
         let decisionJSON: HealthIngestJSON? = {
             guard let id = link?.decisionId, !id.isEmpty else { return nil }
             return .string(id)
@@ -539,7 +545,6 @@ struct HealthIngestDiabetesAdapter {
         let fat: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.fat)
         let protein: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.protein)
         let note: HealthIngestJSON? = row.note.flatMap { note in note.isEmpty ? nil : .string(note) }
-        let fpu: HealthIngestJSON? = row.isFPU ? .bool(true) : nil
         let fpuID: HealthIngestJSON? = row.fpuID.map { .string($0.uuidString) }
         let times = row.id.map { HealthIngestTherapy.carbTimes(id: $0.uuidString) }
         let payload = HealthIngestJSON.object([
@@ -547,7 +552,7 @@ struct HealthIngestDiabetesAdapter {
             "fatGrams": fat,
             "proteinGrams": protein,
             "note": note,
-            "isFPU": fpu,
+            "isFPU": .bool(row.isFPU),
             "fpuID": fpuID,
             "enteredAt": times?.enteredAt.map { .string(HealthIngestTime.string(from: $0)) },
             "editedAt": times?.editedAt.map { .string(HealthIngestTime.string(from: $0)) }
@@ -865,8 +870,20 @@ struct HealthIngestDiabetesAdapter {
             "appGitSha": HealthIngestBuild.gitSha.map { .string($0) },
             "dynamicIsf": note?.dynamicIsf,
             "iobBreakdown": note?.iobBreakdown,
-            "meal": note?.meal
+            "meal": note?.meal,
+            "insulinReq": .decimal(row.insulinReq),
+            "smbUnits": .decimal(row.smbToDeliver),
+            "rate": .decimal(row.rate),
+            "duration": .decimal(row.duration),
+            "scheduledBasal": .decimal(row.scheduledBasal),
+            "profileISF": note?.profileISF.map { .number($0) },
+            "maxSafeBasal": note?.maxSafeBasal.map { .number($0) },
+            "iobLimitReached": note?.iobLimitReached.map { .bool($0) }
         ]
+        if let extra = note?.determination {
+            if let value = extra["minPredBG"] { fields["minPredBG"] = value }
+            if let value = extra["minGuardBG"] { fields["minGuardBG"] = value }
+        }
         let glucose = row.glucose?.doubleValue
         let eventual = row.eventualBG?.doubleValue
         // Version 7 put these stored columns at the top level: glucose, eventual

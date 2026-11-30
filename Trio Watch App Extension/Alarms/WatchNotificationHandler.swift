@@ -18,9 +18,11 @@ final class WatchNotificationHandler: NSObject, UNUserNotificationCenterDelegate
     private func registerCategories(on center: UNUserNotificationCenter) {
         center.getNotificationCategories { existingCategories in
             let glucoseCategory = NotificationCategoryFactory.createGlucoseCategory()
+            let mealCategory = NotificationCategoryFactory.createMealTimeReminderCategory()
 
             var categories = existingCategories
             categories.update(with: glucoseCategory)
+            categories.update(with: mealCategory)
             // UNUserNotificationCenter methods should be called on main thread
             Task { @MainActor in
                 center.setNotificationCategories(categories)
@@ -51,6 +53,10 @@ final class WatchNotificationHandler: NSObject, UNUserNotificationCenterDelegate
     ) {
         defer { completionHandler() }
 
+        if response.actionIdentifier == MealTimeReminderNotification.eatingNow {
+            sendEatingNow()
+            return
+        }
         guard let action = NotificationResponseAction(rawValue: response.actionIdentifier) else { return }
         sendSnoozeRequest(minutes: action.minutes)
     }
@@ -60,6 +66,19 @@ final class WatchNotificationHandler: NSObject, UNUserNotificationCenterDelegate
     /// Relies on the watch app's WCSession owner (e.g., WatchState) to handle
     /// session activation and delegate management.
     /// A duration of 0 ends the active snooze.
+    func sendEatingNow() {
+        guard WCSession.isSupported() else { return }
+        let payload: [String: Any] = [WatchMessageKeys.mealReminderEatingNow: true]
+        let session = WCSession.default
+        if session.isReachable, session.activationState == .activated {
+            session.sendMessage(payload, replyHandler: nil) { _ in
+                session.transferUserInfo(payload)
+            }
+        } else {
+            session.transferUserInfo(payload)
+        }
+    }
+
     func sendSnoozeRequest(minutes: Int) {
         guard WCSession.isSupported() else { return }
         // at once on the watch too: its own alarms snooze while the phone is away

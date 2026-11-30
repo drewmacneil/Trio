@@ -48,7 +48,9 @@ final class TrioUserNotificationAlertScheduler {
         // its actions are registered by `NotificationCategoryFactory` on
         // both the phone (`BaseUserNotificationsManager`) and watch
         // (`WatchNotificationHandler`) UN delegates.
-        content.categoryIdentifier = NotificationCategoryIdentifier.trioAlert.rawValue
+        content.categoryIdentifier = alert.identifier == .mealTimeReminderEat
+            ? NotificationCategoryIdentifier.mealTimeReminder.rawValue
+            : NotificationCategoryIdentifier.trioAlert.rawValue
 
         return UNNotificationRequest(
             identifier: alert.identifier.value,

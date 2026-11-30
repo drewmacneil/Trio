@@ -65,9 +65,11 @@ final class BaseUserNotificationsManager: NSObject, UserNotificationsManager, In
             guard let self else { return }
 
             let glucoseCategory = NotificationCategoryFactory.createGlucoseCategory()
+            let mealCategory = NotificationCategoryFactory.createMealTimeReminderCategory()
 
             var categories = existingCategories
             categories.update(with: glucoseCategory)
+            categories.update(with: mealCategory)
             // UNUserNotificationCenter methods should be called on main thread
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -216,6 +218,11 @@ extension BaseUserNotificationsManager: UNUserNotificationCenterDelegate {
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
         let userInfo = notification.request.content.userInfo
+        if userInfo[AlertUserInfoKey.alertIdentifier.rawValue] as? String
+            == Alert.Identifier.mealTimeReminderEat.alertIdentifier
+        {
+            HealthIngestMealReminder.noteFired(observed: true, at: Date())
+        }
         if userInfo[AlertUserInfoKey.managerIdentifier.rawValue] is String {
             completionHandler([.badge, .sound, .list])
             return

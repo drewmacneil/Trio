@@ -7,6 +7,8 @@ enum HealthIngestSettingsVersion {
         var preferences: Preferences
         var profile: TrioTherapyProfile?
         var activeProfileName: String?
+        /// Nil when the active profile has no stored id. Omitted on the wire. Not inferred from the name.
+        var activeProfileID: UUID? = nil
         var diaHours: Double?
         var maxBolus: Double?
         var maxBasal: Double?
@@ -29,6 +31,7 @@ enum HealthIngestSettingsVersion {
                 let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
                 return trimmed.isEmpty ? nil : .string(trimmed)
             },
+            "activeProfileId": input.activeProfileID.map { .string($0.uuidString) },
             "activeProfileName": .string(Self.profileName(input.activeProfileName)),
             "units": .object([
                 "basal": .string("U/hr"),

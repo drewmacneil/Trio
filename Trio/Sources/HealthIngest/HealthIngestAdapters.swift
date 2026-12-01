@@ -296,6 +296,7 @@ struct HealthIngestDiabetesAdapter {
                 preferences: settings.preferences,
                 profile: chosen.profile,
                 activeProfileName: chosen.name,
+                activeProfileID: profiles?.activeProfileID ?? chosen.profile?.storedID,
                 diaHours: Self.double(pump.insulinActionCurve),
                 maxBolus: Self.double(pump.maxBolus),
                 maxBasal: Self.double(pump.maxBasal),
@@ -323,21 +324,28 @@ struct HealthIngestDiabetesAdapter {
             request.predicate = NSPredicate(format: "date >= %@", since as NSDate)
             return try context.fetch(request).compactMap { row -> HealthIngestRecord? in
                 guard let date = row.date, let name = row.name, !name.isEmpty else { return nil }
-                let trigger = row.trigger?.trimmingCharacters(in: .whitespacesAndNewlines)
-                let payload = HealthIngestJSON.object([
-                    "date": .string(HealthIngestTime.string(from: date)),
-                    "name": .string(name),
-                    "trigger": (trigger?.isEmpty == false) ? .string(trigger!) : nil
-                ])
-                return Self.record(
-                    type: HealthIngestType.profileSwitch,
-                    id: "profile-switch:\(HealthIngestTime.string(from: date)):\(name)",
-                    start: date,
-                    end: nil,
-                    payload: payload
-                )
+                return Self.profileSwitchRecord(name: name, date: date, trigger: row.trigger, profileID: row.profileID)
             }
         }
+    }
+
+    /// `id` is the profile row's id captured with the switch. A nil id is omitted.
+    /// The record id stays `profile-switch:<date>:<name>` so an older row keeps its key.
+    static func profileSwitchRecord(name: String, date: Date, trigger: String?, profileID: UUID?) -> HealthIngestRecord {
+        let trimmedTrigger = trigger?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let payload = HealthIngestJSON.object([
+            "date": .string(HealthIngestTime.string(from: date)),
+            "name": .string(name),
+            "trigger": (trimmedTrigger?.isEmpty == false) ? .string(trimmedTrigger!) : nil,
+            "id": profileID.map { .string($0.uuidString) }
+        ])
+        return record(
+            type: HealthIngestType.profileSwitch,
+            id: "profile-switch:\(HealthIngestTime.string(from: date)):\(name)",
+            start: date,
+            end: nil,
+            payload: payload
+        )
     }
 
     private static func fetchRuns(since: Date, in context: NSManagedObjectContext) throws -> [OverrideRunStored] {
@@ -791,7 +799,7 @@ struct HealthIngestDiabetesAdapter {
         )
     }
 
-    private static func profilePayload(_ stored: StoredTherapyProfiles, live: TrioTherapyProfile?) -> HealthIngestJSON {
+    static func profilePayload(_ stored: StoredTherapyProfiles, live: TrioTherapyProfile?) -> HealthIngestJSON {
         var profiles: [HealthIngestJSON] = stored.inactiveProfiles.map { profileJSON($0) }
         if let active = stored.activeProfileValues {
             profiles.append(profileJSON(active))
@@ -799,8 +807,13 @@ struct HealthIngestDiabetesAdapter {
         let activeName = HealthIngestSettingsVersion.profileName(
             stored.activeProfileName ?? stored.activeProfileValues?.name
         )
+        let activeID = stored.activeProfileID ?? stored.activeProfileValues?.storedID ?? live?.storedID
         if profiles.isEmpty, let live, !HealthIngestSettingsVersion.schedulesArePlaceholder(live) {
-            profiles.append(profileJSON(live.renamed(activeName)))
+            var named = live.renamed(activeName)
+            if named.storedID == nil {
+                named.storedID = activeID
+            }
+            profiles.append(profileJSON(named))
         }
         if profiles.isEmpty {
             profiles.append(.object([
@@ -808,14 +821,15 @@ struct HealthIngestDiabetesAdapter {
                 "basal": .array([.object(["start": .string("00:00"), "rate": .number(0)])])
             ]))
         }
-        return .object([
+        return HealthIngestJSON.object([
             "activeProfileName": .string(activeName),
+            "activeProfileId": activeID.map { .string($0.uuidString) },
             "profiles": .array(profiles)
         ])
     }
 
     private static func profileJSON(_ profile: TrioTherapyProfile) -> HealthIngestJSON {
-        .object([
+        var fields: [String: HealthIngestJSON] = [
             "name": .string(profile.name),
             "basal": .array(profile.basal.map { entry in
                 .object([
@@ -842,7 +856,11 @@ struct HealthIngestDiabetesAdapter {
                     "highMgdl": .number(Self.double(entry.high))
                 ])
             })
-        ])
+        ]
+        if let id = profile.storedID {
+            fields["id"] = .string(id.uuidString)
+        }
+        return .object(fields)
     }
 
     private static func ending(start: Date, minutes: Decimal?, indefinite: Bool) -> Date? {
@@ -892,6 +910,8 @@ struct HealthIngestDiabetesAdapter {
             "predictions": .object(predictions),
             "enacted": enacted,
             "effectiveProfileId": (kept?.effectiveProfileId ?? note?.effectiveProfileId).map { .string($0) },
+            "activeProfileId": (kept?.activeProfileId ?? note?.activeProfileId).flatMap(Self.storedText),
+            "activeProfileName": (kept?.activeProfileName ?? note?.activeProfileName).flatMap(Self.storedText),
             "timeZone": .string(zone),
             "appGitSha": HealthIngestBuild.gitSha.map { .string($0) },
             "dynamicIsf": note?.dynamicIsf,
@@ -948,6 +968,10 @@ struct HealthIngestDiabetesAdapter {
             end: nil,
             payload: payload
         )
+    }
+
+    private static func storedText(_ value: String) -> HealthIngestJSON? {
+        value.isEmpty ? nil : .string(value)
     }
 
     private static func double(_ value: Decimal) -> Double {

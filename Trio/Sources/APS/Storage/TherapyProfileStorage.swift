@@ -11,6 +11,14 @@ struct StoredTherapyProfiles: Equatable, Sendable {
     var scheduledSwitches: [ScheduledProfileSwitch] = []
     /// Occurrences of the scheduled switches up to this instant are done with. Kept with the active profile.
     var scheduledSwitchesSettledAt: Date?
+    /// The active row's id. Kept when that row has a name and no schedule yet. Value equality ignores it.
+    var activeProfileID: UUID?
+
+    static func == (lhs: StoredTherapyProfiles, rhs: StoredTherapyProfiles) -> Bool {
+        lhs.activeProfileName == rhs.activeProfileName && lhs.inactiveProfiles == rhs.inactiveProfiles &&
+            lhs.activeProfileValues == rhs.activeProfileValues && lhs.scheduledSwitches == rhs.scheduledSwitches &&
+            lhs.scheduledSwitchesSettledAt == rhs.scheduledSwitchesSettledAt
+    }
 }
 
 /// A switch to another profile, kept until it is uploaded to Nightscout.
@@ -49,11 +57,13 @@ protocol TherapyProfileStorage {
     /// `profiles.activeProfileName` became active then. Throws without changing anything when two profiles have the same
     /// name ignoring case, a value is out of range, or there is no active profile for the active values, the scheduled
     /// switches or the settled instant.
-    func storeProfiles(
+    /// The returned value is what was saved, with a stable id on every profile. An id the caller already set is kept.
+    /// A profile with no id is given a new random one here. The id is not derived from the name.
+    @discardableResult func storeProfiles(
         _ profiles: StoredTherapyProfiles,
         switchDate: Date?,
         switchTrigger: TherapyProfileSwitch.Trigger?
-    ) async throws
+    ) async throws -> StoredTherapyProfiles
     /// Stores only the settled instant of the scheduled switches. Throws `noActiveProfile` before the profiles are stored.
     func settleScheduledSwitches(at date: Date) async throws
     /// True when the stored profiles or scheduled switches changed after they were last uploaded to Nightscout.
@@ -66,7 +76,7 @@ protocol TherapyProfileStorage {
 }
 
 extension TherapyProfileStorage {
-    func storeProfiles(_ profiles: StoredTherapyProfiles) async throws {
+    @discardableResult func storeProfiles(_ profiles: StoredTherapyProfiles) async throws -> StoredTherapyProfiles {
         try await storeProfiles(profiles, switchDate: nil, switchTrigger: nil)
     }
 }
@@ -99,21 +109,50 @@ final class BaseTherapyProfileStorage: TherapyProfileStorage {
             inactiveProfiles: rows.filter { !$0.isActive }.compactMap(\.therapyProfile).sorted { $0.name < $1.name },
             activeProfileValues: (activeRow?.entries?.count ?? 0) > 0 ? activeRow?.therapyProfile : nil,
             scheduledSwitches: switches.compactMap(\.scheduledProfileSwitch).sortedByWeek,
-            scheduledSwitchesSettledAt: activeRow?.scheduledSwitchesSettledAt
+            scheduledSwitchesSettledAt: activeRow?.scheduledSwitchesSettledAt,
+            activeProfileID: activeRow?.id
         )
     }
 
-    func storeProfiles(
+    /// Fills any missing id with a new random UUID. Ids already set are unchanged.
+    private static func withStableIDs(_ profiles: StoredTherapyProfiles) -> StoredTherapyProfiles {
+        var copy = profiles
+        if copy.activeProfileName != nil {
+            if var values = copy.activeProfileValues {
+                if values.storedID == nil {
+                    values.storedID = copy.activeProfileID ?? UUID()
+                }
+                if let name = copy.activeProfileName {
+                    values = values.renamed(name)
+                }
+                copy.activeProfileValues = values
+                copy.activeProfileID = values.storedID
+            } else if copy.activeProfileID == nil {
+                copy.activeProfileID = UUID()
+            }
+        }
+        copy.inactiveProfiles = copy.inactiveProfiles.map { profile in
+            var profile = profile
+            if profile.storedID == nil {
+                profile.storedID = UUID()
+            }
+            return profile
+        }
+        return copy
+    }
+
+    @discardableResult func storeProfiles(
         _ profiles: StoredTherapyProfiles,
         switchDate: Date?,
         switchTrigger: TherapyProfileSwitch.Trigger?
-    ) async throws {
+    ) async throws -> StoredTherapyProfiles {
         do {
             try Self.validate(profiles)
         } catch {
             warning(.storage, "Therapy profiles not saved", error: error)
             throw error
         }
+        let writing = Self.withStableIDs(profiles)
         try await context.perform { [context] in
             do {
                 for row in try context.fetch(TherapyProfileStored.fetchRequest()) {
@@ -122,24 +161,29 @@ final class BaseTherapyProfileStorage: TherapyProfileStorage {
                 for row in try context.fetch(ScheduledProfileSwitchStored.fetchRequest()) {
                     context.delete(row)
                 }
-                if let activeProfileName = profiles.activeProfileName {
-                    let row = profiles.activeProfileValues.map {
-                        TherapyProfileStored.insert($0.renamed(activeProfileName), into: context)
-                    } ?? TherapyProfileStored(context: context)
+                if let activeProfileName = writing.activeProfileName {
+                    let row: TherapyProfileStored
+                    if let values = writing.activeProfileValues {
+                        row = TherapyProfileStored.insert(values, into: context)
+                    } else {
+                        row = TherapyProfileStored(context: context)
+                        row.id = writing.activeProfileID
+                    }
                     row.name = activeProfileName
                     row.isActive = true
-                    row.scheduledSwitchesSettledAt = profiles.scheduledSwitchesSettledAt
+                    row.scheduledSwitchesSettledAt = writing.scheduledSwitchesSettledAt
                     if let switchDate {
                         let profileSwitch = TherapyProfileSwitchStored(context: context)
                         profileSwitch.name = activeProfileName
                         profileSwitch.date = switchDate
+                        profileSwitch.profileID = row.id
                         profileSwitch.trigger = switchTrigger?.rawValue
                     }
                 }
-                for profile in profiles.inactiveProfiles {
+                for profile in writing.inactiveProfiles {
                     TherapyProfileStored.insert(profile, into: context)
                 }
-                for entry in profiles.scheduledSwitches {
+                for entry in writing.scheduledSwitches {
                     ScheduledProfileSwitchStored.insert(entry, into: context)
                 }
                 try context.save()
@@ -149,6 +193,7 @@ final class BaseTherapyProfileStorage: TherapyProfileStorage {
                 throw error
             }
         }
+        return writing
     }
 
     func settleScheduledSwitches(at date: Date) async throws {

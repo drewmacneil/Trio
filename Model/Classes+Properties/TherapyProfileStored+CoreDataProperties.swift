@@ -6,6 +6,8 @@ public extension TherapyProfileStored {
         NSFetchRequest<TherapyProfileStored>(entityName: "TherapyProfileStored")
     }
 
+    /// Stable identity. Assigned once in the store. A rename does not change it.
+    @NSManaged var id: UUID?
     @NSManaged var isActive: Bool
     @NSManaged var isUploadedToNS: Bool
     @NSManaged var name: String?

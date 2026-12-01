@@ -368,6 +368,9 @@ import Testing
         #expect((resendPayload["minGuardBG"] as? NSNumber)?.doubleValue == 90)
         #expect(resendPayload["effectiveProfileId"] as? String == "profile-1")
         #expect((resendPayload["iobLimitReached"] as? NSNumber)?.boolValue == false)
+        #expect(resendPayload["activeProfileId"] == nil)
+        #expect(resendPayload["activeProfileName"] == nil)
+        #expect(!HealthIngestCanonicalJSON.string(resendRecord.payload).contains("\"activeProfileId\":null"))
 
         let stale = start.addingTimeInterval(-Double(HealthIngestLoopCapture.retentionDays + 2) * 24 * 3600)
         let omitted = await context.perform { () -> HealthIngestRecord? in
@@ -500,6 +503,183 @@ import Testing
         row.cob = 0
         row.reason = "unchanged"
         return row
+    }
+
+    @Test func profileIdentityKeysAreTypedAndOmittedWhenUnknown() async throws {
+        let profileID = UUID(uuidString: "11111111-2222-3333-4444-555555555555")!
+        let otherID = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
+        var weekday = TherapyProfileFixtures.profile(
+            "Weekday",
+            basal: [(0, 1), (21600, 1.2)],
+            carbratio: [(0, 10)],
+            sens: [(0, 40)],
+            target: [(0, 100, 100)]
+        )
+        weekday.storedID = profileID
+        var sport = TherapyProfileFixtures.profile("Sport", basal: [(0, 0.5)])
+        sport.storedID = otherID
+        let stored = StoredTherapyProfiles(
+            activeProfileName: "Weekday",
+            inactiveProfiles: [sport],
+            activeProfileValues: weekday,
+            activeProfileID: profileID
+        )
+        let snapshot = try json(HealthIngestDiabetesAdapter.profilePayload(stored, live: nil))
+        #expect(snapshot["activeProfileId"] as? String == profileID.uuidString)
+        #expect(snapshot["activeProfileName"] as? String == "Weekday")
+        let listed = try #require(snapshot["profiles"] as? [[String: Any]])
+        let ids = Set(listed.compactMap { $0["id"] as? String })
+        #expect(ids == [profileID.uuidString, otherID.uuidString])
+        #expect(listed.allSatisfy { $0["id"] is String && $0["name"] is String })
+
+        let unnamed = StoredTherapyProfiles(
+            activeProfileName: "Weekday",
+            inactiveProfiles: [TherapyProfileFixtures.profile("Sport", basal: [(0, 0.5)])],
+            activeProfileValues: TherapyProfileFixtures.profile("Weekday", basal: [(0, 1)])
+        )
+        let withoutIDs = try json(HealthIngestDiabetesAdapter.profilePayload(unnamed, live: nil))
+        #expect(withoutIDs["activeProfileId"] == nil)
+        let unnamedRows = try #require(withoutIDs["profiles"] as? [[String: Any]])
+        #expect(unnamedRows.allSatisfy { $0["id"] == nil })
+        #expect(!HealthIngestCanonicalJSON.string(HealthIngestDiabetesAdapter.profilePayload(unnamed, live: nil)).contains("\"id\""))
+
+        var preferences = Preferences()
+        preferences.maxIOB = 8
+        let version = HealthIngestSettingsVersion.object(
+            HealthIngestSettingsVersion.Input(
+                preferences: preferences,
+                profile: weekday,
+                activeProfileName: "Weekday",
+                activeProfileID: profileID,
+                diaHours: 6,
+                maxBolus: 10,
+                maxBasal: 3
+            )
+        )
+        let versionJSON = try json(version)
+        #expect(versionJSON["activeProfileId"] as? String == profileID.uuidString)
+        #expect(versionJSON["activeProfileName"] as? String == "Weekday")
+        let versionWithoutID = HealthIngestSettingsVersion.object(
+            HealthIngestSettingsVersion.Input(
+                preferences: preferences,
+                profile: weekday,
+                activeProfileName: "Weekday",
+                diaHours: 6,
+                maxBolus: 10,
+                maxBasal: 3
+            )
+        )
+        #expect(try json(versionWithoutID)["activeProfileId"] == nil)
+        #expect(try json(versionWithoutID)["activeProfileName"] as? String == "Weekday")
+
+        let when = Date(timeIntervalSince1970: 1_700_000_000)
+        let switched = HealthIngestDiabetesAdapter.profileSwitchRecord(
+            name: "Weekday",
+            date: when,
+            trigger: TherapyProfileSwitch.Trigger.local.rawValue,
+            profileID: profileID
+        )
+        let switchPayload = try jsonObject(switched)
+        #expect(switched.type == HealthIngestType.profileSwitch)
+        #expect(switchPayload["id"] as? String == profileID.uuidString)
+        #expect(switchPayload["name"] as? String == "Weekday")
+        #expect(switchPayload["trigger"] as? String == "local")
+        #expect(switched.id == "profile-switch:\(HealthIngestTime.string(from: when)):Weekday")
+        let oldSwitch = HealthIngestDiabetesAdapter.profileSwitchRecord(
+            name: "Weekday",
+            date: when,
+            trigger: "local",
+            profileID: nil
+        )
+        let oldPayload = try jsonObject(oldSwitch)
+        #expect(oldPayload["id"] == nil)
+        #expect(oldPayload["name"] as? String == "Weekday")
+        #expect(oldSwitch.id == switched.id)
+        #expect(!HealthIngestCanonicalJSON.string(oldSwitch.payload).contains("\"id\""))
+
+        var oref = Profile()
+        oref.dia = 6
+        oref.basalprofile = [BasalProfileEntry(start: "00:00:00", minutes: 0, rate: 1)]
+        let plain = HealthIngestLoopCapture.effectiveUpload(oref, identity: nil)
+        let identified = HealthIngestLoopCapture.effectiveUpload(
+            oref,
+            identity: HealthIngestActiveProfile.Identity(id: profileID, name: "Weekday")
+        )
+        #expect(plain.id == identified.id)
+        #expect(plain.id.hasPrefix("effective:"))
+        #expect(plain.id == HealthIngestCanonicalJSON.contentID(prefix: HealthIngestWire.effectiveIDPrefix, payload: plain.payload))
+        let identifiedPayload = try json(identified.payload)
+        #expect(identifiedPayload["id"] as? String == profileID.uuidString)
+        #expect(identifiedPayload["name"] as? String == "Weekday")
+        #expect((identifiedPayload["diaHours"] as? NSNumber)?.doubleValue == 6)
+        #expect(try json(plain.payload)["id"] == nil)
+        #expect(try json(plain.payload)["name"] == nil)
+        #expect(try json(plain.payload)["diaHours"] != nil)
+
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("profile-id-contract-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+        let start = Date().addingTimeInterval(-600)
+        let stack = try await CoreDataStack.createForTests()
+        let context = stack.newTaskContext()
+        let record = await context.perform { () -> HealthIngestRecord? in
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.storeNoteForTests(
+                    HealthIngestLoopCapture.Note(
+                        start: start,
+                        timeZone: HealthIngestTime.zoneIdentifier,
+                        autosensRaw: nil,
+                        effectiveProfileId: "effective:abc",
+                        effectivePayload: nil,
+                        dynamicIsf: nil,
+                        iobBreakdown: nil,
+                        meal: nil,
+                        determination: nil,
+                        profileISF: nil,
+                        maxSafeBasal: nil,
+                        iobLimitReached: nil,
+                        activeProfileId: profileID.uuidString,
+                        activeProfileName: "Weekday"
+                    )
+                )
+                HealthIngestLoopCapture.dropNotesForTests()
+                let row = Self.loopRow(in: context, at: start, insulinSensitivity: 40)
+                row.reason = "Weekday is active"
+                return HealthIngestDiabetesAdapter.loopRecord(from: row)
+            }
+        }
+        let loopPayload = try json(try #require(record).payload)
+        #expect(loopPayload["activeProfileId"] as? String == profileID.uuidString)
+        #expect(loopPayload["activeProfileName"] as? String == "Weekday")
+        #expect(UUID(uuidString: loopPayload["activeProfileId"] as? String ?? "") == profileID)
+
+        let unnamedLoop = await context.perform { () -> HealthIngestRecord? in
+            HealthIngestLoopCapture.isolatedForTests {
+                HealthIngestTherapy.useTestDirectory(directory)
+                HealthIngestLoopCapture.replaceKeptForTests([])
+                HealthIngestLoopCapture.dropNotesForTests()
+                let row = Self.loopRow(in: context, at: start.addingTimeInterval(300), insulinSensitivity: 40)
+                row.reason = "profile Weekday, unchanged"
+                return HealthIngestDiabetesAdapter.loopRecord(from: row)
+            }
+        }
+        let unnamedPayload = try json(try #require(unnamedLoop).payload)
+        #expect(unnamedPayload["activeProfileId"] == nil)
+        #expect(unnamedPayload["activeProfileName"] == nil)
+        #expect(unnamedPayload["reason"] as? String == "profile Weekday, unchanged")
+
+        let found = await context.perform { () -> HealthIngestActiveProfile.Identity? in
+            let active = TherapyProfileStored.insert(weekday, into: context)
+            active.isActive = true
+            let inactive = TherapyProfileStored.insert(sport.renamed("Weekday"), into: context)
+            inactive.isActive = false
+            return HealthIngestActiveProfile.identity(in: context)
+        }
+        #expect(found?.id == profileID)
+        #expect(found?.name == "Weekday")
+        #expect(found?.id != otherID)
     }
 
     private func jsonObject(_ record: HealthIngestRecord) throws -> [String: Any] {

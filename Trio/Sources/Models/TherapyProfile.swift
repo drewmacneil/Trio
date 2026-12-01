@@ -15,6 +15,9 @@ struct TherapyTargetEntry: Equatable, Hashable, Sendable {
 /// A named set of basal rates, carb ratios, insulin sensitivities and glucose targets. Glucose values are in mg/dL.
 struct TrioTherapyProfile: Equatable, Identifiable, Sendable {
     var name: String
+    /// Identity of the stored row. The persistence layer assigns it. It is not derived from `name`.
+    /// Value equality ignores it, so a therapy comparison does not see an id assignment as a dose change.
+    var storedID: UUID?
     let basal: [TherapyScheduleEntry]
     let carbRatio: [TherapyScheduleEntry]
     let sensitivity: [TherapyScheduleEntry]
@@ -30,10 +33,16 @@ struct TrioTherapyProfile: Equatable, Identifiable, Sendable {
         target: [TherapyTargetEntry]
     ) {
         self.name = name
+        self.storedID = nil
         self.basal = basal.map { TherapyScheduleEntry(seconds: $0.seconds, value: $0.value.rounded(scale: 3)) }
         self.carbRatio = carbRatio
         self.sensitivity = sensitivity
         self.target = target.map { TherapyTargetEntry(seconds: $0.seconds, low: $0.low, high: $0.low) }
+    }
+
+    static func == (lhs: TrioTherapyProfile, rhs: TrioTherapyProfile) -> Bool {
+        lhs.name == rhs.name && lhs.basal == rhs.basal && lhs.carbRatio == rhs.carbRatio && lhs.sensitivity == rhs.sensitivity &&
+            lhs.target == rhs.target
     }
 
     var id: String { name }
@@ -124,13 +133,15 @@ extension TrioTherapyProfile {
         insulinSensitivities: InsulinSensitivities? = nil,
         bgTargets: BGTargets? = nil
     ) -> TrioTherapyProfile {
-        TrioTherapyProfile(
+        var profile = TrioTherapyProfile(
             name: name,
             basalProfile: basalProfile ?? basalProfileEntries,
             carbRatios: carbRatios ?? self.carbRatios,
             insulinSensitivities: insulinSensitivities ?? self.insulinSensitivities,
             bgTargets: bgTargets ?? self.bgTargets
         )
+        profile.storedID = storedID
+        return profile
     }
 }
 

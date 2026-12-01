@@ -81,10 +81,10 @@ final class FailableTherapyProfileStorage: TherapyProfileStorage, @unchecked Sen
         _ profiles: StoredTherapyProfiles,
         switchDate: Date?,
         switchTrigger: TherapyProfileSwitch.Trigger?
-    ) async throws {
+    ) async throws -> StoredTherapyProfiles {
         if failsToStore { throw TherapyProfileError.storageFailed }
         try beforeStore?()
-        try await base.storeProfiles(profiles, switchDate: switchDate, switchTrigger: switchTrigger)
+        return try await base.storeProfiles(profiles, switchDate: switchDate, switchTrigger: switchTrigger)
     }
 
     func settleScheduledSwitches(at date: Date) async throws {

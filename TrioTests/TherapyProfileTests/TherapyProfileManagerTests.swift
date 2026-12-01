@@ -444,6 +444,7 @@ import Testing
     @Test("Rename keeps the values and refuses taken names and Default") func rename() async throws {
         let context = try await TherapyProfileTestContext.make()
         try await context.manager.save(sport, originalName: nil, baseFingerprint: nil)
+        let sportID = try #require(context.manager.profile(named: "Sport")?.storedID)
         try await context.manager.save(sport.renamed("School"), originalName: nil, baseFingerprint: nil)
         let fingerprint = sport.fingerprint(units: .mgdL)
 
@@ -453,6 +454,9 @@ import Testing
         try await context.manager.save(sport.renamed("Running"), originalName: "Sport", baseFingerprint: fingerprint)
         #expect(context.manager.profiles().map(\.name) == ["Default", "Running", "School"])
         #expect(context.manager.profile(named: "Running")?.hasSameValues(as: sport) == true)
+        #expect(context.manager.profile(named: "Running")?.storedID == sportID)
+        let schoolID = try #require(context.manager.profile(named: "School")?.storedID)
+        #expect(schoolID != sportID)
 
         let base = context.manager.activeProfile()
         await #expect(throws: TherapyProfileError.cannotRenameDefault) {

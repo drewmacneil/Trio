@@ -19,6 +19,10 @@ enum HealthIngestLoopCapture {
         var maxSafeBasal: Double?
         /// True when the engine clamped insulin because IOB was over max IOB. Logging only.
         var iobLimitReached: Bool?
+        /// Active therapy profile row at capture. Nil when this loop was stored before profiles had ids.
+        var activeProfileId: String? = nil
+        /// Stored name of that same row. Nil when the row had no name. Not parsed from `reason`.
+        var activeProfileName: String? = nil
     }
 
     /// Values a Core Data resend cannot read off `OrefDetermination`. The live
@@ -34,6 +38,9 @@ enum HealthIngestLoopCapture {
     /// `maxSafeBasal` is omitted when the safe-rate function did not return a number.
     /// `iobLimitReached` is omitted when this loop was not captured. A stored
     /// false is sent as false. False is not used to mean "unknown".
+    /// `activeProfileId` and `activeProfileName` are omitted when this loop was
+    /// stored before the profile row had an id. A missing field is unknown.
+    /// The name is not read out of `reason` or any other display string.
     ///
     /// Still only on the 40-note ring, so a resend after that ring drops them
     /// omits the key: `autosensRaw`, `dynamicIsf`, `iobBreakdown`, `meal`, and
@@ -46,6 +53,8 @@ enum HealthIngestLoopCapture {
         var profileISF: Double?
         var maxSafeBasal: Double?
         var iobLimitReached: Bool?
+        var activeProfileId: String?
+        var activeProfileName: String?
 
         init(
             start: Date,
@@ -54,7 +63,9 @@ enum HealthIngestLoopCapture {
             effectiveProfileId: String? = nil,
             profileISF: Double? = nil,
             maxSafeBasal: Double? = nil,
-            iobLimitReached: Bool? = nil
+            iobLimitReached: Bool? = nil,
+            activeProfileId: String? = nil,
+            activeProfileName: String? = nil
         ) {
             self.start = start
             self.minPredBG = minPredBG
@@ -63,6 +74,8 @@ enum HealthIngestLoopCapture {
             self.profileISF = profileISF
             self.maxSafeBasal = maxSafeBasal
             self.iobLimitReached = iobLimitReached
+            self.activeProfileId = activeProfileId
+            self.activeProfileName = activeProfileName
         }
 
         init(note: Note) {
@@ -73,7 +86,9 @@ enum HealthIngestLoopCapture {
                 effectiveProfileId: note.effectiveProfileId,
                 profileISF: note.profileISF,
                 maxSafeBasal: note.maxSafeBasal,
-                iobLimitReached: note.iobLimitReached
+                iobLimitReached: note.iobLimitReached,
+                activeProfileId: note.activeProfileId,
+                activeProfileName: note.activeProfileName
             )
         }
 
@@ -354,8 +369,9 @@ enum HealthIngestLoopCapture {
         variables: TrioCustomOrefVariables,
         at: Date
     ) {
-        let payload = effectivePayload(profile)
-        let profileID = HealthIngestCanonicalJSON.contentID(prefix: HealthIngestWire.effectiveIDPrefix, payload: payload)
+        let upload = effectiveUpload(profile, identity: HealthIngestActiveProfile.current())
+        let payload = upload.payload
+        let profileID = upload.id
         let zone = TimeZone.current.identifier
         let current = iob.first
         var notes = notes()
@@ -372,7 +388,9 @@ enum HealthIngestLoopCapture {
                 determination: extraDetermination(determination),
                 profileISF: profileISF(profile, at: determination.deliverAt ?? at),
                 maxSafeBasal: maxSafeBasal(profile),
-                iobLimitReached: determination.iobLimitReached
+                iobLimitReached: determination.iobLimitReached,
+                activeProfileId: upload.activeProfileId,
+                activeProfileName: upload.activeProfileName
             )
         )
         if notes.count > 40 { notes.removeFirst(notes.count - 40) }
@@ -455,6 +473,23 @@ enum HealthIngestLoopCapture {
         guard let value = try? TempBasalFunctions.getMaxSafeBasalRate(profile: profile) else { return nil }
         let number = NSDecimalNumber(decimal: value).doubleValue
         return number.isFinite ? number : nil
+    }
+
+    /// Schedule hash plus the active profile's id and name. The hash is taken
+    /// before those two fields are added, so `effectiveProfileId` stays the
+    /// schedule hash. A missing identity omits both fields.
+    static func effectiveUpload(
+        _ profile: Profile,
+        identity: HealthIngestActiveProfile.Identity?
+    ) -> (id: String, payload: HealthIngestJSON, activeProfileId: String?, activeProfileName: String?) {
+        let schedule = effectivePayload(profile)
+        let id = HealthIngestCanonicalJSON.contentID(prefix: HealthIngestWire.effectiveIDPrefix, payload: schedule)
+        return (
+            id,
+            HealthIngestActiveProfile.annotated(schedule, identity: identity),
+            identity?.id.uuidString,
+            identity?.name
+        )
     }
 
     private static func effectivePayload(_ profile: Profile) -> HealthIngestJSON {
@@ -604,5 +639,48 @@ enum HealthIngestLoopCapture {
         let directory = base.appendingPathComponent("HealthIngest", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory.appendingPathComponent(name)
+    }
+}
+
+/// The active therapy profile row, read when a loop is captured. Logging only.
+enum HealthIngestActiveProfile {
+    struct Identity: Equatable, Sendable {
+        var id: UUID
+        /// Stored name. Nil when the row has none. Never filled in from other text.
+        var name: String?
+    }
+
+    /// Test seam. Production leaves this nil and reads the store.
+    static var lookupOverride: (() -> Identity?)?
+
+    static func current() -> Identity? {
+        if let lookupOverride { return lookupOverride() }
+        let context = CoreDataStack.shared.newTaskContext()
+        var found: Identity?
+        context.performAndWait {
+            found = identity(in: context)
+        }
+        return found
+    }
+
+    /// The active row's id and stored name. An inactive row is not a match, even when its name is the same.
+    /// A row with no id is unknown.
+    static func identity(in context: NSManagedObjectContext) -> Identity? {
+        let request = TherapyProfileStored.fetchRequest()
+        request.predicate = NSPredicate(format: "isActive == YES")
+        request.fetchLimit = 1
+        guard let row = try? context.fetch(request).first, let id = row.id else { return nil }
+        let name = row.name.flatMap { $0.isEmpty ? nil : $0 }
+        return Identity(id: id, name: name)
+    }
+
+    /// Adds `id` and `name` beside the schedule. The caller hashes the schedule first.
+    static func annotated(_ schedule: HealthIngestJSON, identity: Identity?) -> HealthIngestJSON {
+        guard let identity, case .object(var fields) = schedule else { return schedule }
+        fields["id"] = .string(identity.id.uuidString)
+        if let name = identity.name, !name.isEmpty {
+            fields["name"] = .string(name)
+        }
+        return .object(fields)
     }
 }

@@ -16,6 +16,7 @@ extension TherapyProfileStored {
         into context: NSManagedObjectContext
     ) -> TherapyProfileStored {
         let row = TherapyProfileStored(context: context)
+        row.id = profile.storedID ?? UUID()
         row.name = profile.name
 
         func entry(_ kind: TherapyProfileEntryStored.Kind, _ seconds: Int, _ value: Decimal, high: Decimal? = nil) {
@@ -42,7 +43,7 @@ extension TherapyProfileStored {
                 .map { TherapyScheduleEntry(seconds: Int($0.seconds), value: $0.value?.decimalValue ?? 0) }
         }
 
-        return TrioTherapyProfile(
+        var profile = TrioTherapyProfile(
             name: name,
             basal: schedule(.basal),
             carbRatio: schedule(.carbRatio),
@@ -55,6 +56,8 @@ extension TherapyProfileStored {
                 )
             }
         )
+        profile.storedID = id
+        return profile
     }
 }
 

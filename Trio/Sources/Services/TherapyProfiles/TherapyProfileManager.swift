@@ -288,14 +288,18 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
         var activeName = stored.activeProfileName ?? TrioTherapyProfile.defaultName
         var inactiveProfiles = stored.inactiveProfiles
         let live = liveProfile(named: activeName)
+        var activeID = stored.activeProfileID ?? stored.activeProfileValues?.storedID
         if let storedValues = stored.activeProfileValues, !storedValues.hasSameValues(as: live),
            let index = inactiveProfiles.firstIndex(where: { $0.hasSameValues(as: live) })
         {
             let switchedTo = inactiveProfiles.remove(at: index)
             inactiveProfiles.append(storedValues.renamed(activeName))
             activeName = switchedTo.name
+            activeID = switchedTo.storedID
         }
-        let profiles = (inactiveProfiles + [live.renamed(activeName)]).sorted { lhs, rhs in
+        var liveNamed = live.renamed(activeName)
+        liveNamed.storedID = activeID
+        let profiles = (inactiveProfiles + [liveNamed]).sorted { lhs, rhs in
             if lhs.isDefault != rhs.isDefault { return lhs.isDefault }
             return lhs.name.localizedStandardCompare(rhs.name) == .orderedAscending
         }
@@ -339,12 +343,17 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
         switchDate: Date? = nil,
         switchTrigger: TherapyProfileSwitch.Trigger? = nil
     ) async throws {
+        let stored: StoredTherapyProfiles
         do {
-            try await therapyProfileStorage.storeProfiles(profiles, switchDate: switchDate, switchTrigger: switchTrigger)
+            stored = try await therapyProfileStorage.storeProfiles(
+                profiles,
+                switchDate: switchDate,
+                switchTrigger: switchTrigger
+            )
         } catch is TherapyProfileStorageError {
             throw TherapyProfileError.storageFailed
         }
-        storedProfilesLock.withLock { storedProfiles = profiles }
+        storedProfilesLock.withLock { storedProfiles = stored }
     }
 
     private func settleScheduledSwitches(at date: Date) async throws {
@@ -435,8 +444,9 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
                 throw TherapyProfileError.pumpSuspended
             }
             try await write()
-            let live = self.liveProfile(named: active.name)
+            var live = self.liveProfile(named: active.name)
             if let index = state.profiles.firstIndex(where: { $0.name == active.name }) {
+                live.storedID = state.profiles[index].storedID
                 state.profiles[index] = live
             }
             do {
@@ -548,7 +558,10 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
                 }
             }
 
-            let updated = profile.renamed(newName)
+            var updated = profile.renamed(newName)
+            if updated.storedID == nil {
+                updated.storedID = original?.storedID
+            }
             let reason = original.map {
                 TherapyProfileValidator.validateChanges(updated, from: $0, basalLimits: self.basalLimits)
             } ?? TherapyProfileValidator.validate(updated, basalLimits: self.basalLimits)
@@ -615,13 +628,17 @@ final class BaseTherapyProfileManager: TherapyProfileManager, Injectable, @unche
             if activeProfileName != TrioTherapyProfile.defaultName, !inactiveProfiles.contains(where: \.isDefault) {
                 inactiveProfiles.append(self.liveProfile(named: TrioTherapyProfile.defaultName))
             }
+            let importedActive = profiles.first { $0.name == activeProfileName }
+            var live = self.liveProfile(named: activeProfileName)
+            live.storedID = importedActive?.storedID
             try await self.store(
                 StoredTherapyProfiles(
                     activeProfileName: activeProfileName,
                     inactiveProfiles: inactiveProfiles,
-                    activeProfileValues: self.liveProfile(named: activeProfileName),
+                    activeProfileValues: live,
                     scheduledSwitches: scheduledSwitches,
-                    scheduledSwitchesSettledAt: self.now()
+                    scheduledSwitchesSettledAt: self.now(),
+                    activeProfileID: importedActive?.storedID
                 )
             )
         }

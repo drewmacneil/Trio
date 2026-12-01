@@ -26,12 +26,14 @@ enum TherapyProfileFixtures {
 
 extension TrioTherapyProfile {
     func withSensitivity(_ value: Decimal) -> TrioTherapyProfile {
-        TrioTherapyProfile(
+        var profile = TrioTherapyProfile(
             name: name,
             basal: basal,
             carbRatio: carbRatio,
             sensitivity: [TherapyScheduleEntry(seconds: 0, value: value)],
             target: target
         )
+        profile.storedID = storedID
+        return profile
     }
 }

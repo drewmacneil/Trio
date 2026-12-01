@@ -39,7 +39,7 @@ class CoreDataStack: ObservableObject {
 
     private static let uploadFlags: Set<String> = ["isUploadedToNS", "isUploadedToHealth", "isUploadedToTidepool"]
 
-    private init(inMemory: Bool = false) {
+    private init(inMemory: Bool = false, storeURL: URL? = nil) {
         self.inMemory = inMemory
 
         // Initialize persistent container immediately
@@ -52,7 +52,9 @@ class CoreDataStack: ObservableObject {
             fatalError("Failed \(DebuggingIdentifiers.failed) to retrieve a persistent store description")
         }
 
-        if inMemory {
+        if let storeURL {
+            description.url = storeURL
+        } else if inMemory {
             description.url = URL(fileURLWithPath: "/dev/null")
         }
 
@@ -99,6 +101,20 @@ class CoreDataStack: ObservableObject {
         let stack = CoreDataStack(inMemory: true)
         try await stack.initializeStack()
         return stack
+    }
+
+    /// A file-backed stack. Lightweight migration runs, then profiles with no id get one.
+    static func createForTests(storeAt url: URL) async throws -> CoreDataStack {
+        let stack = CoreDataStack(storeURL: url)
+        try await stack.initializeStack()
+        return stack
+    }
+
+    func unloadStoreForTests() throws {
+        let coordinator = persistentContainer.persistentStoreCoordinator
+        for store in coordinator.persistentStores {
+            try coordinator.remove(store)
+        }
     }
 
     // Used for Canvas Preview
@@ -302,6 +318,7 @@ class CoreDataStack: ObservableObject {
                 throw error
             }
 
+            Self.backfillTherapyProfileIDs(in: persistentContainer)
             setupPersistentStoreChangeNotifications()
 
             info(.storage, "Core Data stack initialized")
@@ -326,6 +343,35 @@ class CoreDataStack: ObservableObject {
                 // We've exhausted our retries
                 error(.storage, "Core Data initialization failed after \(maxRetries) attempts")
                 throw initError
+            }
+        }
+    }
+}
+
+// MARK: - Profile identity
+
+extension CoreDataStack {
+    /// Gives each stored profile a random id the first time this model opens a store that has none.
+    /// A row that already has an id is left as it is. The id is not derived from the profile name.
+    /// A switch stored before profiles had ids stays without one.
+    static func backfillTherapyProfileIDs(in container: NSPersistentContainer) {
+        let context = container.newBackgroundContext()
+        context.name = "therapyProfileIDBackfill"
+        context.mergePolicy = NSMergeByPropertyObjectTrumpMergePolicy
+        context.performAndWait {
+            do {
+                let request = TherapyProfileStored.fetchRequest()
+                request.predicate = NSPredicate(format: "id == nil")
+                let rows = try context.fetch(request)
+                guard !rows.isEmpty else { return }
+                for row in rows {
+                    row.id = UUID()
+                }
+                if context.hasChanges {
+                    try context.save()
+                }
+            } catch {
+                warning(.storage, "Assigning therapy profile ids failed", error: error)
             }
         }
     }

@@ -93,6 +93,13 @@ enum HealthIngestWire {
     /// `dynamicIsf`, `iobBreakdown`, and `meal` stay on the 40-note ring, so a
     /// resend after that ring drops them omits those keys too. Meal reminder
     /// rows are new and are not reread from Core Data.
+    /// Profile identity (`activeProfileId`, `activeProfileName`, and `id` on a
+    /// profile snapshot, a profile switch, and an effective profile) is the
+    /// stored profile row. A row written before that attribute existed has no
+    /// id. The field is omitted. It is not inferred from a name. This is not a
+    /// mapping version: a rewind would not find an id that was never stored.
+    /// `effectiveProfileId` stays the hash of the schedules and `diaHours`.
+    /// The profile id and name are added after that hash.
     /// Each later version needs a step in `HealthIngestMappingUpgrade.steps`.
     /// A missing step resets the HealthKit backfill instead of skipping the resend.
     /// A longer history window is `HealthIngestHorizon`, not a new mapping version.

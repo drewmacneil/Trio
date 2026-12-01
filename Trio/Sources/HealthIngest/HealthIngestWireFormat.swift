@@ -212,6 +212,12 @@ enum HealthIngestType {
     static let sleepStage = "sleep_stage"
     static let activeEnergy = "active_energy"
     static let exerciseMinutes = "exercise_minutes"
+    /// Apple Health blood glucose. Not Trio's `glucose` records.
+    static let hkGlucose = "hk_glucose"
+    /// Apple Health insulin delivery. Not Trio's `bolus`, `temp_basal`, or `smb` records.
+    static let hkInsulin = "hk_insulin"
+    /// Apple Health dietary carbohydrates. Not Trio's `carbs` records.
+    static let hkCarbs = "hk_carbs"
     static let deletion = "deletion"
     static let cgmEvent = "cgm_event"
     static let mealReminder = "meal_reminder"
@@ -222,11 +228,12 @@ enum HealthIngestType {
 
     static let contentAddressed: Set<String> = [profileSnapshot, settingsSnapshot, effectiveProfile]
 
-    /// Samples read from HealthKit. Trio glucose is not in this set: the uploader
-    /// does not read HealthKit glucose, and Trio's own glucose records do not
-    /// carry HealthKit source fields.
+    /// Samples read from HealthKit. Trio's own glucose, insulin, and carb records
+    /// are not in this set and do not carry HealthKit source fields. Apple Health
+    /// glucose, insulin, and carbs are `hk_glucose`, `hk_insulin`, and `hk_carbs`.
     static let healthKitTypes: Set<String> = [
-        workout, heartRate, restingHR, hrv, sleepStage, activeEnergy, exerciseMinutes
+        workout, heartRate, restingHR, hrv, sleepStage, activeEnergy, exerciseMinutes,
+        hkGlucose, hkInsulin, hkCarbs
     ]
 
     /// Trio's own records. They upload ahead of a HealthKit backfill.
@@ -259,6 +266,9 @@ enum HealthIngestType {
         case sleepStage: return "Sleep"
         case activeEnergy: return "Active energy"
         case exerciseMinutes: return "Exercise minutes"
+        case hkGlucose: return "Apple Health glucose"
+        case hkInsulin: return "Apple Health insulin"
+        case hkCarbs: return "Apple Health carbs"
         case deletion: return "Deletion"
         case cgmEvent: return "CGM event"
         case mealReminder: return "Meal reminder"
@@ -284,6 +294,9 @@ enum HealthIngestType {
         exerciseMinutes,
         glucose,
         heartRate,
+        hkCarbs,
+        hkGlucose,
+        hkInsulin,
         hrv,
         loopCycle,
         loopStat,

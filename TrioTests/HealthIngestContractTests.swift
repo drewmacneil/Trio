@@ -682,6 +682,198 @@ import Testing
         #expect(found?.id != otherID)
     }
 
+    @Test func appleHealthPayloadsUseContractKeys() throws {
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let glucoseType = try #require(HKQuantityType.quantityType(forIdentifier: .bloodGlucose))
+        let insulinType = try #require(HKQuantityType.quantityType(forIdentifier: .insulinDelivery))
+        let carbType = try #require(HKQuantityType.quantityType(forIdentifier: .dietaryCarbohydrates))
+        let mgdl = HealthIngestHealthMapping.milligramsPerDeciliter
+        let mmol = HKUnit.moleUnit(with: .milli, molarMass: HKUnitMolarMassBloodGlucose).unitDivided(by: .liter())
+
+        let glucose = HKQuantitySample(
+            type: glucoseType,
+            quantity: HKQuantity(unit: mgdl, doubleValue: 101),
+            start: start,
+            end: start
+        )
+        let mmolQuantity = HKQuantity(unit: mmol, doubleValue: 5)
+        let converted = HKQuantitySample(
+            type: glucoseType,
+            quantity: mmolQuantity,
+            start: start.addingTimeInterval(300),
+            end: start.addingTimeInterval(300)
+        )
+        let glucoseRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: glucose, recordType: HealthIngestType.hkGlucose)
+        )
+        let convertedRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: converted, recordType: HealthIngestType.hkGlucose)
+        )
+        #expect(glucoseRecord.type == "hk_glucose")
+        #expect(glucoseRecord.id == glucose.uuid.uuidString)
+        #expect(glucoseRecord.start == glucose.startDate)
+        #expect(glucoseRecord.end == glucose.endDate)
+        #expect(glucoseRecord.sourceName == glucose.sourceRevision.source.name)
+        #expect(glucoseRecord.sourceBundleIdentifier == glucose.sourceRevision.source.bundleIdentifier)
+        #expect(convertedRecord.id == converted.uuid.uuidString)
+        #expect(convertedRecord.sourceBundleIdentifier == converted.sourceRevision.source.bundleIdentifier)
+        let glucosePayload = try json(glucoseRecord.payload)
+        let convertedPayload = try json(convertedRecord.payload)
+        #expect(Set(glucosePayload.keys) == ["mgdl", "source"])
+        #expect((glucosePayload["mgdl"] as? NSNumber)?.doubleValue == 101)
+        #expect(glucosePayload["source"] as? String == "healthkit")
+        let expectedMgdl = mmolQuantity.doubleValue(for: mgdl)
+        #expect(abs(((convertedPayload["mgdl"] as? NSNumber)?.doubleValue ?? -1) - expectedMgdl) < 0.000_001)
+        #expect(HealthIngestHealthMapping.glucosePayload(mgdl: .nan) == nil)
+        #expect(HealthIngestHealthMapping.glucosePayload(mgdl: .infinity) == nil)
+        #expect(HealthIngestHealthMapping.glucosePayload(mgdl: 0) != nil)
+
+        let bolus = HKQuantitySample(
+            type: insulinType,
+            quantity: HKQuantity(unit: .internationalUnit(), doubleValue: 1.25),
+            start: start,
+            end: start.addingTimeInterval(30),
+            metadata: [
+                HKMetadataKeyInsulinDeliveryReason: NSNumber(value: HKInsulinDeliveryReason.bolus.rawValue),
+                HKMetadataKeyWasUserEntered: NSNumber(value: false)
+            ]
+        )
+        let basal = HKQuantitySample(
+            type: insulinType,
+            quantity: HKQuantity(unit: .internationalUnit(), doubleValue: 0.8),
+            start: start.addingTimeInterval(60),
+            end: start.addingTimeInterval(3600),
+            metadata: [
+                HKMetadataKeyInsulinDeliveryReason: NSNumber(value: HKInsulinDeliveryReason.basal.rawValue),
+                HKMetadataKeyWasUserEntered: NSNumber(value: true)
+            ]
+        )
+        // HealthKit throws if an insulin sample is created without
+        // HKMetadataKeyInsulinDeliveryReason. A stored sample can still omit
+        // HKMetadataKeyWasUserEntered, and a query result with no reason is
+        // mapped by the function below.
+        let reasonOnly = HKQuantitySample(
+            type: insulinType,
+            quantity: HKQuantity(unit: .internationalUnit(), doubleValue: 2),
+            start: start.addingTimeInterval(120),
+            end: start.addingTimeInterval(150),
+            metadata: [
+                HKMetadataKeyInsulinDeliveryReason: NSNumber(value: HKInsulinDeliveryReason.bolus.rawValue)
+            ]
+        )
+        let withTrioText = HKQuantitySample(
+            type: insulinType,
+            quantity: HKQuantity(unit: .internationalUnit(), doubleValue: 0.5),
+            start: start.addingTimeInterval(180),
+            end: start.addingTimeInterval(200),
+            metadata: [
+                HKMetadataKeyInsulinDeliveryReason: NSNumber(value: HKInsulinDeliveryReason.bolus.rawValue),
+                "Trio Insulin Type": "bolus"
+            ]
+        )
+        let bolusRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: bolus, recordType: HealthIngestType.hkInsulin)
+        )
+        let basalRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: basal, recordType: HealthIngestType.hkInsulin)
+        )
+        let reasonOnlyRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: reasonOnly, recordType: HealthIngestType.hkInsulin)
+        )
+        let trioTextRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: withTrioText, recordType: HealthIngestType.hkInsulin)
+        )
+        #expect(bolusRecord.id == bolus.uuid.uuidString)
+        #expect(bolusRecord.start == bolus.startDate)
+        #expect(bolusRecord.end == bolus.endDate)
+        #expect(basalRecord.end == basal.endDate)
+        let bolusPayload = try json(bolusRecord.payload)
+        let basalPayload = try json(basalRecord.payload)
+        let reasonOnlyPayload = try json(reasonOnlyRecord.payload)
+        let trioTextPayload = try json(trioTextRecord.payload)
+        let absentPayload = try json(
+            try #require(HealthIngestHealthMapping.insulinPayload(units: 2, deliveryReason: nil, wasUserEntered: nil))
+        )
+        #expect(Set(bolusPayload.keys) == ["deliveryReason", "source", "units", "wasUserEntered"])
+        #expect((bolusPayload["units"] as? NSNumber)?.doubleValue == 1.25)
+        #expect(bolusPayload["deliveryReason"] as? String == "bolus")
+        #expect((bolusPayload["wasUserEntered"] as? NSNumber)?.boolValue == false)
+        #expect(bolusPayload["source"] as? String == "healthkit")
+        #expect(basalPayload["deliveryReason"] as? String == "basal")
+        #expect((basalPayload["wasUserEntered"] as? NSNumber)?.boolValue == true)
+        #expect(reasonOnlyPayload["deliveryReason"] as? String == "bolus")
+        #expect(reasonOnlyPayload["wasUserEntered"] is NSNull)
+        #expect((reasonOnlyPayload["units"] as? NSNumber)?.doubleValue == 2)
+        #expect(absentPayload["deliveryReason"] is NSNull)
+        #expect(absentPayload["wasUserEntered"] is NSNull)
+        #expect((absentPayload["units"] as? NSNumber)?.doubleValue == 2)
+        #expect(trioTextPayload["deliveryReason"] as? String == "bolus")
+        #expect(trioTextPayload["wasUserEntered"] is NSNull)
+        #expect(!HealthIngestCanonicalJSON.string(trioTextRecord.payload).contains("Trio"))
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(metadata: nil) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(metadata: [:]) == nil)
+        #expect(HealthIngestHealthMapping.wasUserEntered(metadata: nil) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(
+            metadata: [HKMetadataKeyInsulinDeliveryReason: NSNumber(value: 99)]
+        ) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(metadata: ["Trio Insulin Type": "bolus"]) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(
+            metadata: [HKMetadataKeyInsulinDeliveryReason: "bolus"]
+        ) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(
+            metadata: [HKMetadataKeyInsulinDeliveryReason: NSNumber(value: true)]
+        ) == nil)
+        #expect(HealthIngestHealthMapping.insulinDeliveryReason(
+            metadata: [HKMetadataKeyInsulinDeliveryReason: NSNumber(value: HKInsulinDeliveryReason.basal.rawValue)]
+        ) == .basal)
+        #expect(HealthIngestHealthMapping.wasUserEntered(metadata: [HKMetadataKeyWasUserEntered: "false"]) == nil)
+        #expect(HealthIngestHealthMapping.insulinPayload(units: .nan, deliveryReason: nil, wasUserEntered: nil) == nil)
+
+        let carbs = HKQuantitySample(
+            type: carbType,
+            quantity: HKQuantity(unit: .gram(), doubleValue: 30),
+            start: start,
+            end: start.addingTimeInterval(1),
+            metadata: [HKMetadataKeyWasUserEntered: NSNumber(value: true)]
+        )
+        let plainCarbs = HKQuantitySample(
+            type: carbType,
+            quantity: HKQuantity(unit: .gram(), doubleValue: 12),
+            start: start.addingTimeInterval(60),
+            end: start.addingTimeInterval(60)
+        )
+        let carbRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: carbs, recordType: HealthIngestType.hkCarbs)
+        )
+        let plainCarbRecord = try #require(
+            HealthIngestHealthKitReader.record(forQuantity: plainCarbs, recordType: HealthIngestType.hkCarbs)
+        )
+        #expect(carbRecord.type == "hk_carbs")
+        #expect(carbRecord.id == carbs.uuid.uuidString)
+        #expect(carbRecord.start == carbs.startDate)
+        #expect(carbRecord.end == carbs.endDate)
+        #expect(plainCarbRecord.end == plainCarbs.endDate)
+        let carbPayload = try json(carbRecord.payload)
+        let plainCarbPayload = try json(plainCarbRecord.payload)
+        #expect(Set(carbPayload.keys) == ["grams", "source", "wasUserEntered"])
+        #expect((carbPayload["grams"] as? NSNumber)?.doubleValue == 30)
+        #expect((carbPayload["wasUserEntered"] as? NSNumber)?.boolValue == true)
+        #expect(carbPayload["source"] as? String == "healthkit")
+        #expect((plainCarbPayload["grams"] as? NSNumber)?.doubleValue == 12)
+        #expect(plainCarbPayload["wasUserEntered"] is NSNull)
+        #expect(HealthIngestHealthMapping.carbPayload(grams: .infinity, wasUserEntered: false) == nil)
+        #expect(HealthIngestType.hkGlucose != HealthIngestType.glucose)
+        #expect(HealthIngestType.hkInsulin != HealthIngestType.bolus)
+        #expect(HealthIngestType.hkInsulin != HealthIngestType.tempBasal)
+        #expect(HealthIngestType.hkInsulin != HealthIngestType.smb)
+        #expect(HealthIngestType.hkCarbs != HealthIngestType.carbs)
+        #expect(HealthIngestType.healthKitTypes.contains(HealthIngestType.hkGlucose))
+        #expect(HealthIngestType.healthKitTypes.contains(HealthIngestType.hkInsulin))
+        #expect(HealthIngestType.healthKitTypes.contains(HealthIngestType.hkCarbs))
+        #expect(!HealthIngestType.isPriorityLane(HealthIngestType.hkGlucose))
+        #expect(HealthIngestType.isPriorityLane(HealthIngestType.glucose))
+    }
+
     private func jsonObject(_ record: HealthIngestRecord) throws -> [String: Any] {
         let wire = try recordJSON(record)
         return try #require(wire["payload"] as? [String: Any])

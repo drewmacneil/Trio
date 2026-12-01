@@ -13,6 +13,8 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
     case heart
     case sleep
     case activity
+    /// Apple Health glucose, insulin, and carbs. Not Trio's own treatment records.
+    case appleHealth
 
     var id: String { rawValue }
 
@@ -29,12 +31,14 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
         case .heart: return "Heart rate, resting heart rate, and HRV"
         case .sleep: return "Sleep"
         case .activity: return "Active energy and exercise minutes"
+        case .appleHealth: return "Apple Health glucose, insulin, and carbs"
         }
     }
 
     var readsHealthKit: Bool {
         switch self {
         case .activity,
+             .appleHealth,
              .heart,
              .sleep,
              .workouts:
@@ -79,6 +83,11 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
         case .pumpEvents: return [HealthIngestType.pumpEvent]
         case .sleep: return [HealthIngestType.sleepStage]
         case .workouts: return [HealthIngestType.workout]
+        case .appleHealth: return [
+                HealthIngestType.hkGlucose,
+                HealthIngestType.hkInsulin,
+                HealthIngestType.hkCarbs
+            ]
         }
     }
 }

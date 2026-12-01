@@ -395,6 +395,47 @@ import Testing
         #expect(hits.isEmpty)
     }
 
+    @Test func healthKitIngestDoesNotParseMetadataText() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let directory = root.appendingPathComponent("Trio/Sources/HealthIngest")
+        let files = try FileManager.default.subpathsOfDirectory(atPath: directory.path)
+        var trioKeyHits: [String] = []
+        for file in files where file.hasSuffix(".swift") {
+            let source = try String(contentsOf: directory.appendingPathComponent(file), encoding: .utf8)
+            if source.contains("Trio Insulin Type") {
+                trioKeyHits.append(file)
+            }
+        }
+        #expect(trioKeyHits.isEmpty)
+
+        let reader = try String(
+            contentsOf: directory.appendingPathComponent("HealthIngestHealthKit.swift"),
+            encoding: .utf8
+        )
+        let forbidden = [
+            "HKUnit(from:",
+            "components(separatedBy:",
+            "NSRegularExpression",
+            ".split(",
+            "com.dexcom",
+            "Dexcom"
+        ]
+        var hits: [String] = []
+        for word in forbidden where reader.contains(word) {
+            hits.append(word)
+        }
+        #expect(hits.isEmpty)
+        #expect(reader.contains("HKMetadataKeyInsulinDeliveryReason"))
+        #expect(reader.contains("HKMetadataKeyWasUserEntered"))
+        #expect(reader.contains(".bloodGlucose"))
+        #expect(reader.contains(".insulinDelivery"))
+        #expect(reader.contains(".dietaryCarbohydrates"))
+        #expect(reader.contains("gramUnit(with: .milli)"))
+        #expect(reader.contains("internationalUnit()"))
+    }
+
     /// Notes are excluded: an armed reminder keeps the upstream prefix, and the rest of the row must match.
     private func dosingProfile(from therapy: TrioTherapyProfile) -> Profile {
         var profile = Profile()

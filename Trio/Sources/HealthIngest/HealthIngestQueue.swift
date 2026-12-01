@@ -424,6 +424,14 @@ final class HealthIngestDisk {
         save(untils, name: "backfill-until.json")
     }
 
+    func loadBackfillState() -> HealthIngestBackfillStateFile? {
+        load(HealthIngestBackfillStateFile.self, name: "backfill-state.json")
+    }
+
+    func saveBackfillState(_ state: HealthIngestBackfillStateFile) {
+        save(state, name: "backfill-state.json")
+    }
+
     /// Accepted rows for the Core Data rewrite card. Cleared when the cursor is cleared.
     func loadRewriteRowsSent() -> Int {
         load(Int.self, name: "rewrite-rows.json") ?? 0

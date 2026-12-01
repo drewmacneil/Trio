@@ -19,6 +19,103 @@ enum HealthIngestSleep {
     }
 }
 
+/// `HKInsulinDeliveryReason` as the ingest enum. Absent or unrecognized values stay nil.
+enum HealthIngestInsulinDeliveryReason: String, Equatable {
+    case basal
+    case bolus
+
+    static func mapped(_ reason: HKInsulinDeliveryReason) -> Self? {
+        switch reason {
+        case .basal: return .basal
+        case .bolus: return .bolus
+        @unknown default: return nil
+        }
+    }
+}
+
+/// A query that hit the reader's timeout. Not an `HKError` code.
+enum HealthIngestBackfillErrorCode {
+    static let timedOut = 1_001
+}
+
+/// One HealthKit type's backfill cursor. A finished type keeps its cursor and sets
+/// `completed`, so it is not the same as a type whose cursor is still moving.
+struct HealthIngestTypeBackfillState: Codable, Equatable {
+    var cursor: Date?
+    var lastPageSize: Int?
+    var lastErrorCode: Int?
+    var completed: Bool
+}
+
+struct HealthIngestBackfillStateFile: Codable, Equatable {
+    var version: Int
+    var types: [String: HealthIngestTypeBackfillState]
+}
+
+/// Version 1 is the cursors file alone: a missing cursor meant the type was finished,
+/// including when a short page had not reached the query's end. Version 2 keeps a
+/// typed row per type and does not treat a short page as finished.
+enum HealthIngestBackfillStateMigration {
+    static let currentVersion = 2
+
+    struct Input: Equatable {
+        var legacyCursors: [String: Date]
+        var readTypes: [String]
+        var progress: HealthIngestPersistedBackfill?
+        var horizonDays: Int?
+        var now: Date
+    }
+
+    struct Output: Equatable {
+        var version: Int
+        var types: [String: HealthIngestTypeBackfillState]
+    }
+
+    /// Types that still have a legacy cursor keep it. Types the old logic marked
+    /// finished have no cursor left, so they are re-checked from the window start
+    /// when this phone has actually run a backfill. A fresh install has no window
+    /// and is left empty.
+    static func plan(_ input: Input) -> Output {
+        let resume = resumeCursor(input)
+        var types: [String: HealthIngestTypeBackfillState] = [:]
+        for recordType in input.readTypes {
+            if let cursor = input.legacyCursors[recordType] {
+                types[recordType] = HealthIngestTypeBackfillState(
+                    cursor: cursor,
+                    lastPageSize: nil,
+                    lastErrorCode: nil,
+                    completed: false
+                )
+            } else if let resume {
+                types[recordType] = HealthIngestTypeBackfillState(
+                    cursor: resume,
+                    lastPageSize: nil,
+                    lastErrorCode: nil,
+                    completed: false
+                )
+            }
+        }
+        return Output(version: currentVersion, types: types)
+    }
+
+    /// Where a type with no saved cursor should be read from again.
+    /// An in-progress pass uses its window start, else the earliest cursor's window.
+    /// A recorded year with no cursors left is read from the start of that year.
+    /// A 90-day horizon, or a picker value with no pass, does not start a read.
+    static func resumeCursor(_ input: Input) -> Date? {
+        if let progress = input.progress, progress.active, progress.windowStart.timeIntervalSince1970 > 0 {
+            return progress.windowStart
+        }
+        if let earliest = input.legacyCursors.values.min() {
+            return HealthIngestBackfillProgress.recover(earliestCursor: earliest, now: input.now).windowStart
+        }
+        if let days = input.horizonDays, days >= HealthIngestHorizon.days {
+            return input.now.addingTimeInterval(-Double(days) * 24 * 3600)
+        }
+        return nil
+    }
+}
+
 /// Reads HealthKit samples for the uploader. Tests substitute a scripted implementation.
 protocol HealthIngestHealthKitQuerying: AnyObject {
     func samples(
@@ -69,6 +166,13 @@ final class HealthIngestHealthKitReader {
         HealthIngestFailure(kind: .read, message: failureText(recordType: recordType, error: error))
     }
 
+    static func errorCode(_ error: Error) -> Int {
+        if error is HealthKitQueryTimeout {
+            return HealthIngestBackfillErrorCode.timedOut
+        }
+        return (error as NSError).code
+    }
+
     static func failureText(recordType: String, error: Error) -> String {
         if error is HealthKitQueryTimeout {
             return "\(recordType) timed out"
@@ -84,12 +188,14 @@ final class HealthIngestHealthKitReader {
     private let lock = NSLock()
     private var observers: [HKObserverQuery] = []
     private var anchors: [String: HKQueryAnchor] = [:]
-    private var cursors: [String: Date] = [:]
+    private var states: [String: HealthIngestTypeBackfillState] = [:]
     /// Exclusive end for a gap backfill. Nil reads through now.
     private var untils: [String: Date] = [:]
     private var loaded = false
     /// Nil follows the device lock. Tests set this so a locked read can be simulated.
     var protectedDataOverride: Bool?
+    /// Nil uses the clock. Tests pin the migration's "now".
+    var backfillStateNow: Date?
 
     init(store: HKHealthStore, disk: HealthIngestDisk, queries: HealthIngestHealthKitQuerying? = nil) {
         self.store = store
@@ -148,11 +254,22 @@ final class HealthIngestHealthKitReader {
         loadIfNeeded()
         lock.lock()
         for kind in Self.readTypes() where preferences.isOn(kind.category) {
-            if let existing = cursors[kind.recordType] {
-                cursors[kind.recordType] = min(existing, since)
+            var state = states[kind.recordType] ?? HealthIngestTypeBackfillState(
+                cursor: nil,
+                lastPageSize: nil,
+                lastErrorCode: nil,
+                completed: false
+            )
+            let pending = state.completed ? nil : state.cursor
+            if let pending {
+                state.cursor = min(pending, since)
             } else {
-                cursors[kind.recordType] = since
+                state.cursor = since
             }
+            state.completed = false
+            state.lastPageSize = nil
+            state.lastErrorCode = nil
+            states[kind.recordType] = state
             untils[kind.recordType] = until
         }
         lock.unlock()
@@ -162,7 +279,7 @@ final class HealthIngestHealthKitReader {
     func resetBackfillCursors() {
         loadIfNeeded()
         lock.lock()
-        cursors.removeAll()
+        states.removeAll()
         untils.removeAll()
         lock.unlock()
         persist()
@@ -172,7 +289,9 @@ final class HealthIngestHealthKitReader {
         loadIfNeeded()
         lock.lock()
         defer { lock.unlock() }
-        return Self.readTypes().contains { preferences.isOn($0.category) && cursors[$0.recordType] != nil }
+        return Self.readTypes().contains { kind in
+            preferences.isOn(kind.category) && pendingCursor(kind.recordType) != nil
+        }
     }
 
     /// Receives one page of mapped records. The reader never accumulates pages, so at most
@@ -285,12 +404,15 @@ final class HealthIngestHealthKitReader {
     }
 
     /// Returns an error message, or nil when the page was read (or the type had nothing left).
+    /// A page shorter than `limit` is not the end of the type. HealthKit can return fewer
+    /// samples than requested while later samples still match the predicate, and it does
+    /// that without an error. The type is finished only when the query returns no rows
+    /// for the rest of the window, or a sample is at or past the query's end bound.
     private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> HealthIngestFailure? {
         guard let cursor = cursor(for: kind.recordType) else { return nil }
         let until = untilDate(for: kind.recordType)
         if let until, cursor >= until {
-            setCursor(nil, for: kind.recordType)
-            persist()
+            savePage(recordType: kind.recordType, cursor: cursor, pageSize: 0, completed: true)
             return nil
         }
         let predicate = HKQuery.predicateForSamples(withStart: cursor, end: until, options: .strictStartDate)
@@ -304,6 +426,7 @@ final class HealthIngestHealthKitReader {
             // Same rule as the anchored path: do not finish or advance this cursor unless
             // the page was actually readable. An empty result while locked used to clear it.
             if await deviceCanReadProtectedData() == false {
+                recordReadError(recordType: kind.recordType, code: HealthIngestProtectedData.databaseInaccessibleCode)
                 return Self.pausedFailure()
             }
             let kept = samples.filter { sample in
@@ -311,25 +434,29 @@ final class HealthIngestHealthKitReader {
                 return sample.startDate < until
             }
             guard let last = kept.last else {
-                setCursor(nil, for: kind.recordType)
-                persist()
+                savePage(recordType: kind.recordType, cursor: cursor, pageSize: samples.count, completed: true)
                 return nil
             }
             let records = autoreleasepool { kept.compactMap { Self.map($0, kind: kind) } }
             if !records.isEmpty { await sink(records) }
-            let hitEnd = until.map { last.startDate >= $0 || kept.count < samples.count } ?? false
-            if kept.count < limit || hitEnd {
-                setCursor(nil, for: kind.recordType)
+            let reachedEnd = until.map { last.startDate >= $0 || kept.count < samples.count } ?? false
+            if reachedEnd {
+                savePage(recordType: kind.recordType, cursor: cursor, pageSize: samples.count, completed: true)
             } else if last.startDate > cursor {
-                setCursor(last.startDate, for: kind.recordType)
+                savePage(recordType: kind.recordType, cursor: last.startDate, pageSize: samples.count, completed: false)
             } else {
-                setCursor(last.startDate.addingTimeInterval(1), for: kind.recordType)
+                savePage(
+                    recordType: kind.recordType,
+                    cursor: last.startDate.addingTimeInterval(1),
+                    pageSize: samples.count,
+                    completed: false
+                )
             }
-            persist()
             return nil
         } catch {
             if error is CancellationError || Task.isCancelled { return nil }
             warning(.healthKit, "Health Ingest \(kind.recordType) backfill failed", error: error)
+            recordReadError(recordType: kind.recordType, code: Self.errorCode(error))
             if HealthIngestProtectedData.isDatabaseInaccessible(error) {
                 return Self.pausedFailure()
             }
@@ -340,13 +467,45 @@ final class HealthIngestHealthKitReader {
     private func cursor(for recordType: String) -> Date? {
         lock.lock()
         defer { lock.unlock() }
-        return cursors[recordType]
+        return pendingCursor(recordType)
     }
 
-    private func setCursor(_ date: Date?, for recordType: String) {
+    /// Caller holds `lock`. A completed type keeps its cursor date and is not pending.
+    private func pendingCursor(_ recordType: String) -> Date? {
+        guard let state = states[recordType], !state.completed else { return nil }
+        return state.cursor
+    }
+
+    private func savePage(recordType: String, cursor: Date, pageSize: Int, completed: Bool) {
+        updateState(recordType: recordType) { state in
+            state.cursor = cursor
+            state.lastPageSize = pageSize
+            state.lastErrorCode = nil
+            state.completed = completed
+        }
+        persist()
+    }
+
+    private func recordReadError(recordType: String, code: Int) {
+        updateState(recordType: recordType) { state in
+            state.lastErrorCode = code
+        }
+        persist()
+    }
+
+    private func updateState(recordType: String, _ body: (inout HealthIngestTypeBackfillState) -> Void) {
         lock.lock()
-        cursors[recordType] = date
-        if date == nil { untils[recordType] = nil }
+        var state = states[recordType] ?? HealthIngestTypeBackfillState(
+            cursor: nil,
+            lastPageSize: nil,
+            lastErrorCode: nil,
+            completed: false
+        )
+        body(&state)
+        if state.completed {
+            untils[recordType] = nil
+        }
+        states[recordType] = state
         lock.unlock()
     }
 
@@ -362,29 +521,62 @@ final class HealthIngestHealthKitReader {
         defer { lock.unlock() }
         let dates = Self.readTypes().compactMap { kind -> Date? in
             guard preferences.isOn(kind.category) else { return nil }
-            return cursors[kind.recordType]
+            return pendingCursor(kind.recordType)
         }
         return dates.min()
     }
 
     private func loadIfNeeded() {
         lock.lock()
-        defer { lock.unlock() }
-        guard !loaded else { return }
+        if loaded {
+            lock.unlock()
+            return
+        }
         loaded = true
-        cursors = disk.loadCursors()
+        let legacyCursors = disk.loadCursors()
+        let storedState = disk.loadBackfillState()
         untils = disk.loadBackfillUntils()
         for (key, data) in disk.loadAnchors() {
             if let anchor = try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data) {
                 anchors[key] = anchor
             }
         }
+        if let storedState, storedState.version >= HealthIngestBackfillStateMigration.currentVersion {
+            states = storedState.types
+            lock.unlock()
+            return
+        }
+        let horizon = disk.loadHorizon()
+        let horizonDays: Int?
+        if let horizon, horizon.pendingSince == nil, horizon.days >= HealthIngestHorizon.days {
+            horizonDays = horizon.days
+        } else {
+            horizonDays = nil
+        }
+        let output = HealthIngestBackfillStateMigration.plan(
+            HealthIngestBackfillStateMigration.Input(
+                legacyCursors: legacyCursors,
+                readTypes: Self.readTypes().map(\.recordType),
+                progress: disk.loadBackfillProgress(),
+                horizonDays: horizonDays,
+                now: backfillStateNow ?? Date()
+            )
+        )
+        states = output.types
+        lock.unlock()
+        persist()
     }
 
     private func persist() {
         lock.lock()
-        let cursors = self.cursors
+        let states = self.states
         let untils = self.untils
+        var pending: [String: Date] = [:]
+        for (recordType, state) in states where !state.completed {
+            if let cursor = state.cursor {
+                pending[recordType] = cursor
+            }
+        }
         var stored: [String: Data] = [:]
         for (key, anchor) in anchors {
             if let data = try? NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true) {
@@ -392,7 +584,13 @@ final class HealthIngestHealthKitReader {
             }
         }
         lock.unlock()
-        disk.saveCursors(cursors)
+        disk.saveCursors(pending)
+        disk.saveBackfillState(
+            HealthIngestBackfillStateFile(
+                version: HealthIngestBackfillStateMigration.currentVersion,
+                types: states
+            )
+        )
         disk.saveBackfillUntils(untils)
         disk.saveAnchors(stored)
     }
@@ -425,7 +623,10 @@ final class HealthIngestHealthKitReader {
             (HealthIngestType.restingHR, .heart, .restingHeartRate),
             (HealthIngestType.hrv, .heart, .heartRateVariabilitySDNN),
             (HealthIngestType.activeEnergy, .activity, .activeEnergyBurned),
-            (HealthIngestType.exerciseMinutes, .activity, .appleExerciseTime)
+            (HealthIngestType.exerciseMinutes, .activity, .appleExerciseTime),
+            (HealthIngestType.hkGlucose, .appleHealth, .bloodGlucose),
+            (HealthIngestType.hkInsulin, .appleHealth, .insulinDelivery),
+            (HealthIngestType.hkCarbs, .appleHealth, .dietaryCarbohydrates)
         ]
         for (recordType, category, identifier) in quantities {
             if let type = HKQuantityType.quantityType(forIdentifier: identifier) {
@@ -496,12 +697,59 @@ final class HealthIngestHealthKitReader {
             value = sample.quantity.doubleValue(for: .kilocalorie())
         case HealthIngestType.exerciseMinutes:
             value = sample.quantity.doubleValue(for: .minute())
+        case HealthIngestType.hkGlucose,
+             HealthIngestType.hkInsulin,
+             HealthIngestType.hkCarbs:
+            return mapAppleHealthQuantity(sample, recordType: recordType)
         default:
             return nil
         }
         guard let payload = HealthIngestHealthMapping.quantityPayload(recordType: recordType, value: value) else {
             return nil
         }
+        guard case .value(let end) = HealthIngestHealthMapping.sampleEnd(
+            recordType: recordType,
+            start: sample.startDate,
+            end: sample.endDate
+        ) else { return nil }
+        return record(
+            sample: sample,
+            type: recordType,
+            id: sample.uuid.uuidString,
+            start: sample.startDate,
+            end: end,
+            payload: payload
+        )
+    }
+
+    /// Testable entry for an Apple Health quantity sample. The backfill uses the same function.
+    static func record(forQuantity sample: HKQuantitySample, recordType: String) -> HealthIngestRecord? {
+        mapQuantity(sample, recordType: recordType)
+    }
+
+    private static func mapAppleHealthQuantity(_ sample: HKQuantitySample, recordType: String) -> HealthIngestRecord? {
+        let payload: HealthIngestJSON?
+        switch recordType {
+        case HealthIngestType.hkGlucose:
+            let mgdl = sample.quantity.doubleValue(for: HealthIngestHealthMapping.milligramsPerDeciliter)
+            payload = HealthIngestHealthMapping.glucosePayload(mgdl: mgdl)
+        case HealthIngestType.hkInsulin:
+            let units = sample.quantity.doubleValue(for: .internationalUnit())
+            payload = HealthIngestHealthMapping.insulinPayload(
+                units: units,
+                deliveryReason: HealthIngestHealthMapping.insulinDeliveryReason(metadata: sample.metadata),
+                wasUserEntered: HealthIngestHealthMapping.wasUserEntered(metadata: sample.metadata)
+            )
+        case HealthIngestType.hkCarbs:
+            let grams = sample.quantity.doubleValue(for: .gram())
+            payload = HealthIngestHealthMapping.carbPayload(
+                grams: grams,
+                wasUserEntered: HealthIngestHealthMapping.wasUserEntered(metadata: sample.metadata)
+            )
+        default:
+            return nil
+        }
+        guard let payload else { return nil }
         guard case .value(let end) = HealthIngestHealthMapping.sampleEnd(
             recordType: recordType,
             start: sample.startDate,
@@ -698,6 +946,57 @@ enum HealthIngestHealthMapping {
         ])
     }
 
+    /// Milligrams per deciliter, built from HealthKit units. Not parsed from a unit string.
+    static let milligramsPerDeciliter: HKUnit = HKUnit.gramUnit(with: .milli)
+        .unitDivided(by: .literUnit(with: .deci))
+
+    static func glucosePayload(mgdl: Double) -> HealthIngestJSON? {
+        guard mgdl.isFinite else { return nil }
+        return .object([
+            "mgdl": .number(mgdl),
+            "source": .string(source)
+        ])
+    }
+
+    static func insulinPayload(
+        units: Double,
+        deliveryReason: HealthIngestInsulinDeliveryReason?,
+        wasUserEntered: Bool?
+    ) -> HealthIngestJSON? {
+        guard units.isFinite else { return nil }
+        return .object([
+            "units": .number(units),
+            "deliveryReason": deliveryReason.map { .string($0.rawValue) } ?? .null,
+            "wasUserEntered": wasUserEntered.map { .bool($0) } ?? .null,
+            "source": .string(source)
+        ])
+    }
+
+    static func carbPayload(grams: Double, wasUserEntered: Bool?) -> HealthIngestJSON? {
+        guard grams.isFinite else { return nil }
+        return .object([
+            "grams": .number(grams),
+            "wasUserEntered": wasUserEntered.map { .bool($0) } ?? .null,
+            "source": .string(source)
+        ])
+    }
+
+    /// `HKMetadataKeyInsulinDeliveryReason`. A bool, a string, or an unknown raw value is nil.
+    static func insulinDeliveryReason(metadata: [String: Any]?) -> HealthIngestInsulinDeliveryReason? {
+        guard let metadata, let raw = metadata[HKMetadataKeyInsulinDeliveryReason] else { return nil }
+        guard let number = raw as? NSNumber else { return nil }
+        if CFGetTypeID(number) == CFBooleanGetTypeID() { return nil }
+        guard let reason = HKInsulinDeliveryReason(rawValue: number.intValue) else { return nil }
+        return HealthIngestInsulinDeliveryReason.mapped(reason)
+    }
+
+    /// `HKMetadataKeyWasUserEntered`. A non-number is nil. The bool is not parsed from text.
+    static func wasUserEntered(metadata: [String: Any]?) -> Bool? {
+        guard let metadata, let raw = metadata[HKMetadataKeyWasUserEntered] else { return nil }
+        guard let number = raw as? NSNumber else { return nil }
+        return number.boolValue
+    }
+
     static func workoutPayload(
         activity: String,
         durationSeconds: TimeInterval,
@@ -742,6 +1041,9 @@ enum HealthIngestHealthMapping {
             || recordType == HealthIngestType.exerciseMinutes
             || recordType == HealthIngestType.sleepStage
             || recordType == HealthIngestType.workout
+            || recordType == HealthIngestType.hkGlucose
+            || recordType == HealthIngestType.hkInsulin
+            || recordType == HealthIngestType.hkCarbs
         if interval { return .value(end) }
         return .value(end == start ? nil : end)
     }

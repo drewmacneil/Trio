@@ -69,6 +69,8 @@ Run it from this checkout. It refuses to start unless `git rev-parse HEAD` equal
 
 The script reads its own credential from outside the repo and outside `/Users/Shared/trio-ci-scripts`. Do not read, print, or quote that credential or the contents of its file. Do not search the process list, environment, shell history, keychain, or home directory for it. If the script cannot read its credential, ask the human.
 
+A Build Trio run whose Build job is cancelled before GitHub assigns a hosted runner is retried by `.github/workflows/retry_build.yml` (up to four times, waiting 10, 20, 40, then 60 minutes). That retry uses the same run id. Do not start another dispatch for that run while a retry is still pending. A compile, test, signing, or upload failure is not retried.
+
 Check run status with the public API and no credentials. Unauthenticated `GET` returns 200 for this public repository:
 
 ```sh

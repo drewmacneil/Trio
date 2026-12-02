@@ -62,11 +62,13 @@ struct HealthIngestBackfillStateFile: Codable, Equatable {
 /// including when a short page had not reached the query's end. Version 2 keeps a
 /// typed row per type and does not treat a short page as finished. Version 2 also
 /// reopened those finished types at the window start and dropped their end bound,
-/// so a later read could span the whole year. Version 3 keeps a type that already
-/// finished its bound, and puts a known bound back on a type that was reopened
-/// with no end and has not read a page since.
+/// so a later read could span the whole year. Version 3 puts a known bound back on
+/// a type reopened with no end, but leaves it pending at the window start even when
+/// coverage had already reached that bound. Version 4 resumes at the covered edge,
+/// or marks the type finished when that edge has reached the bound. A span with no
+/// recorded coverage is still read.
 enum HealthIngestBackfillStateMigration {
-    static let currentVersion = 3
+    static let currentVersion = 4
 
     struct Input: Equatable {
         var legacyCursors: [String: Date]
@@ -86,20 +88,68 @@ enum HealthIngestBackfillStateMigration {
         var untils: [String: Date]
     }
 
-    /// Current files are returned as stored. Version 2 is repaired in place.
-    /// Older files keep a legacy cursor, and a missing cursor is re-checked from
-    /// the window start. A re-check uses a known pass bound when one is stored,
-    /// and does not move a cursor that is already past the window start.
-    /// A fresh install has no window and is left empty.
+    /// Current files are returned as stored. Version 2 is repaired in place, then
+    /// coverage is settled. Older files keep a legacy cursor, and a missing cursor
+    /// is re-checked from the window start. A re-check uses a known pass bound when
+    /// one is stored, and does not move a cursor that is already past the window
+    /// start. A fresh install has no window and is left empty.
     static func plan(_ input: Input) -> Output {
         if let version = input.storedVersion, version >= currentVersion {
             return Output(version: version, types: input.storedTypes, untils: input.untils)
         }
+        let base: (types: [String: HealthIngestTypeBackfillState], untils: [String: Date])
         if let version = input.storedVersion, version >= 2 {
-            let repaired = repair(input)
-            return Output(version: currentVersion, types: repaired.types, untils: repaired.untils)
+            base = repair(input)
+        } else {
+            let legacy = migrateLegacy(input)
+            base = (legacy.types, legacy.untils)
         }
-        return migrateLegacy(input)
+        let settled = settleCoverage(types: base.types, untils: base.untils)
+        return Output(version: currentVersion, types: settled.types, untils: settled.untils)
+    }
+
+    /// A cursor behind recorded coverage moves to that edge. A type whose coverage
+    /// or cursor has reached its end is finished. Coverage that stops short of a
+    /// later bound stays pending at that edge. A type with no recorded coverage
+    /// keeps its cursor, including one parked at the window start.
+    static func settleCoverage(
+        types: [String: HealthIngestTypeBackfillState],
+        untils: [String: Date]
+    ) -> (types: [String: HealthIngestTypeBackfillState], untils: [String: Date]) {
+        var types = types
+        var untils = untils
+        for (recordType, var state) in types {
+            let until = untils[recordType]
+            if state.readThroughNow != true, let covered = state.coveredUntil, let cursor = state.cursor, cursor < covered {
+                state.cursor = covered
+            }
+            if state.readThroughNow == true {
+                state.completed = true
+                types[recordType] = state
+                continue
+            }
+            let coveredReached = state.coveredUntil.map { covered in
+                until.map { covered >= $0 } ?? false
+            } ?? false
+            let cursorReached = state.cursor.map { cursor in
+                until.map { cursor >= $0 } ?? false
+            } ?? false
+            if coveredReached || cursorReached {
+                state.completed = true
+                if let until {
+                    let covered = state.coveredUntil.map { max($0, until) } ?? until
+                    state.coveredUntil = covered
+                    untils[recordType] = covered
+                }
+            } else if let covered = state.coveredUntil, let until, covered < until {
+                state.completed = false
+                if state.cursor == nil || (state.cursor ?? covered) < covered {
+                    state.cursor = covered
+                }
+            }
+            types[recordType] = state
+        }
+        return (types, untils)
     }
 
     /// A type reopened at the window start, with no end and no successful page,
@@ -217,7 +267,7 @@ enum HealthIngestBackfillWindow {
         if covers(state, since: since, until: until) {
             return nil
         }
-        if state.completed, let start = state.windowStart, since < start, endIsInside(state, until: until) {
+        if let start = state.windowStart, since < start, endIsInside(state, until: until) {
             let gapEnd = until.map { min($0, start) } ?? start
             return Read(
                 cursor: since,
@@ -227,18 +277,32 @@ enum HealthIngestBackfillWindow {
                 readThroughNow: state.readThroughNow
             )
         }
-        let cursor: Date
-        if let pending = state.completed ? nil : state.cursor {
-            cursor = min(pending, since)
-        } else {
-            cursor = since
+        let covered = state.readThroughNow == true ? nil : state.coveredUntil
+        let pending = state.completed ? nil : state.cursor
+        var cursor = pending ?? since
+        // Samples from this window's start up to the cursor were already read.
+        // An earlier `since` before that start is a real gap and is read from there.
+        if since < cursor {
+            let start = state.windowStart ?? cursor
+            if since < start {
+                cursor = since
+            }
         }
-        let preserve = !state.completed
+        if let covered, cursor < covered {
+            let start = state.windowStart ?? covered
+            if since >= start {
+                cursor = covered
+            }
+        }
+        if let until, cursor >= until {
+            return nil
+        }
+        let preserve = !state.completed || covered != nil || state.readThroughNow == true
         return Read(
             cursor: cursor,
             until: until,
             windowStart: min(state.windowStart ?? since, since),
-            coveredUntil: preserve ? state.coveredUntil : nil,
+            coveredUntil: preserve ? covered : nil,
             readThroughNow: preserve ? state.readThroughNow : nil
         )
     }
@@ -272,28 +336,61 @@ enum HealthIngestBackfillWindow {
     }
 }
 
-/// One HealthKit query's date window. Workouts are read in fixed chunks so a
-/// page is never a whole-year predicate. Other types keep a single end bound.
-enum HealthIngestBackfillPage {
-    static let workoutChunk: TimeInterval = 7 * 24 * 3600
+/// Chunk length and query timeout for one HealthKit type. The reader does not
+/// branch on these values. A heavy type uses a short chunk so the page returns
+/// inside its timeout. A year of exercise minutes is tens of thousands of rows;
+/// six hours of that is one page.
+enum HealthIngestBackfillRead {
+    struct Spec: Equatable {
+        var chunk: TimeInterval
+        var timeout: TimeInterval
+    }
 
+    /// A type with no row still uses `HealthIngestBackfillPage.query`.
+    static let fallback = Spec(chunk: 24 * 3600, timeout: 30)
+
+    static let specs: [String: Spec] = [
+        HealthIngestType.workout: Spec(chunk: 7 * 24 * 3600, timeout: 90),
+        HealthIngestType.heartRate: Spec(chunk: 6 * 3600, timeout: 30),
+        HealthIngestType.restingHR: Spec(chunk: 14 * 24 * 3600, timeout: 30),
+        HealthIngestType.hrv: Spec(chunk: 24 * 3600, timeout: 30),
+        HealthIngestType.activeEnergy: Spec(chunk: 6 * 3600, timeout: 30),
+        HealthIngestType.exerciseMinutes: Spec(chunk: 6 * 3600, timeout: 30),
+        HealthIngestType.hkGlucose: Spec(chunk: 6 * 3600, timeout: 30),
+        HealthIngestType.hkInsulin: Spec(chunk: 24 * 3600, timeout: 30),
+        HealthIngestType.hkCarbs: Spec(chunk: 24 * 3600, timeout: 30),
+        HealthIngestType.sleepStage: Spec(chunk: 14 * 24 * 3600, timeout: 30)
+    ]
+
+    static func spec(for recordType: String) -> Spec {
+        specs[recordType] ?? fallback
+    }
+}
+
+/// One HealthKit query's date window. Every type uses this. `chunk` comes from
+/// `HealthIngestBackfillRead` and is not chosen inside this function.
+enum HealthIngestBackfillPage {
     struct Query: Equatable {
         var end: Date?
-        /// An empty result finishes the type. A workout chunk that ends sooner advances.
+        /// An empty result finishes the type when the chunk has reached the bound.
         var emptyFinishesType: Bool
         /// Cursor after an empty chunk that is not the end of the type.
         var emptyAdvance: Date?
     }
 
-    static func query(recordType: String, cursor: Date, until: Date?, now: Date) -> Query {
-        guard recordType == HealthIngestType.workout else {
-            return Query(end: until, emptyFinishesType: true, emptyAdvance: nil)
-        }
-        let chunkEnd = cursor.addingTimeInterval(workoutChunk)
-        let end = until.map { min(chunkEnd, $0) } ?? min(chunkEnd, now)
-        let finishes = until.map { end >= $0 } ?? (end >= now)
+    static func query(cursor: Date, until: Date?, now: Date, chunk: TimeInterval) -> Query {
+        let chunkEnd = cursor.addingTimeInterval(max(chunk, 1))
+        let bound = until ?? now
+        let end = min(chunkEnd, bound)
+        let finishes = end >= bound
         return Query(end: end, emptyFinishesType: finishes, emptyAdvance: finishes ? nil : end)
     }
+}
+
+/// The record types `HealthIngestHealthKitReader` backfills, in read order.
+struct HealthIngestBackfillKind: Equatable {
+    var recordType: String
+    var sampleIdentifier: String
 }
 
 /// Reads HealthKit samples for the uploader. Tests substitute a scripted implementation.
@@ -329,12 +426,14 @@ enum HealthIngestProtectedData {
 /// Incremental HealthKit reads. Anchors persist on disk. The first sync is one day; older samples
 /// come from an explicit backfill, paged so a long history does not run as one radio burst.
 final class HealthIngestHealthKitReader {
-    static let queryTimeout: TimeInterval = 30
-    /// Workouts are larger samples and were hitting the 30s limit.
-    static let workoutQueryTimeout: TimeInterval = 90
-
     static func timeout(for recordType: String) -> TimeInterval {
-        recordType == HealthIngestType.workout ? workoutQueryTimeout : queryTimeout
+        HealthIngestBackfillRead.spec(for: recordType).timeout
+    }
+
+    static func backfillKinds() -> [HealthIngestBackfillKind] {
+        readTypes().map {
+            HealthIngestBackfillKind(recordType: $0.recordType, sampleIdentifier: $0.sampleType.identifier)
+        }
     }
 
     /// The underlying error text, not a generic "could not backfill" line.
@@ -508,9 +607,11 @@ final class HealthIngestHealthKitReader {
         return errors
     }
 
-    /// Backfill reads round-robin across types, one `pageLimit` page at a time, `maxPages` pages
-    /// in total per call. The cursor for a type only advances after its page went to `sink`.
-    /// A failed or locked read leaves that cursor where it is, so the same window is retried.
+    /// One page from the oldest pending type, then the next. Each type gets at most
+    /// one successful page per call, so a type still at the window start is not
+    /// stuck behind an earlier type. A failed page does not count toward `maxPages`
+    /// and that type is skipped for the rest of the call. The cursor advances only
+    /// after the page went to `sink`. A failed or locked read leaves it where it is.
     func backfill(
         preferences: HealthIngestPreferences,
         pageLimit: Int,
@@ -523,27 +624,37 @@ final class HealthIngestHealthKitReader {
         }
         loadIfNeeded()
         var errors: [HealthIngestFailure] = []
-        var skipped: Set<String> = []
+        var skipping: Set<String> = []
         var pages = 0
         while pages < maxPages, !Task.isCancelled {
-            var progressed = false
-            for kind in Self.readTypes() where preferences.isOn(kind.category) {
-                if pages >= maxPages || Task.isCancelled { break }
-                if skipped.contains(kind.recordType) { continue }
-                guard cursor(for: kind.recordType) != nil else { continue }
-                progressed = true
-                pages += 1
-                if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: sink) {
-                    errors.append(failure)
-                    if failure.kind == .paused {
-                        return errors
-                    }
-                    skipped.insert(kind.recordType)
+            guard let kind = nextBackfillKind(preferences: preferences, skipping: skipping) else { break }
+            if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: sink) {
+                errors.append(failure)
+                if failure.kind == .paused {
+                    return errors
                 }
+                skipping.insert(kind.recordType)
+            } else {
+                skipping.insert(kind.recordType)
+                pages += 1
             }
-            if !progressed { break }
         }
         return errors
+    }
+
+    /// Oldest pending cursor first. Ties keep `readTypes` order.
+    private func nextBackfillKind(preferences: HealthIngestPreferences, skipping: Set<String>) -> SampleKind? {
+        let kinds = Self.readTypes().enumerated().filter { _, kind in
+            preferences.isOn(kind.category)
+                && !skipping.contains(kind.recordType)
+                && cursor(for: kind.recordType) != nil
+        }
+        return kinds.min { lhs, rhs in
+            let left = cursor(for: lhs.element.recordType) ?? .distantFuture
+            let right = cursor(for: rhs.element.recordType) ?? .distantFuture
+            if left != right { return left < right }
+            return lhs.offset < rhs.offset
+        }?.element
     }
 
     private func anchoredPages(kind: SampleKind, limit: Int, maxPages: Int, sink: PageSink) async -> [HealthIngestFailure] {
@@ -599,11 +710,12 @@ final class HealthIngestHealthKitReader {
             return nil
         }
         let now = backfillStateNow ?? Date()
+        let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
         let page = HealthIngestBackfillPage.query(
-            recordType: kind.recordType,
             cursor: cursor,
             until: until,
-            now: now
+            now: now,
+            chunk: spec.chunk
         )
         if page.emptyFinishesType, let end = page.end, cursor >= end {
             savePage(recordType: kind.recordType, cursor: cursor, pageSize: 0, completed: true)
@@ -615,7 +727,7 @@ final class HealthIngestHealthKitReader {
                 type: kind.sampleType,
                 predicate: predicate,
                 limit: limit,
-                timeout: Self.timeout(for: kind.recordType)
+                timeout: spec.timeout
             )
             // Same rule as the anchored path: do not finish or advance this cursor unless
             // the page was actually readable. An empty result while locked used to clear it.
@@ -640,8 +752,15 @@ final class HealthIngestHealthKitReader {
             let reachedEnd = until.map { last.startDate >= $0 || kept.count < samples.count } ?? false
             if reachedEnd {
                 savePage(recordType: kind.recordType, cursor: cursor, pageSize: samples.count, completed: true)
-            } else if last.startDate > cursor {
-                savePage(recordType: kind.recordType, cursor: last.startDate, pageSize: samples.count, completed: false)
+            } else if last.startDate > cursor || lastPageSize(for: kind.recordType) == nil {
+                // The first page that lands on its own start still moves the cursor onto
+                // that sample. A later page that returns the same instant steps past it.
+                savePage(
+                    recordType: kind.recordType,
+                    cursor: max(last.startDate, cursor),
+                    pageSize: samples.count,
+                    completed: false
+                )
             } else {
                 savePage(
                     recordType: kind.recordType,
@@ -652,7 +771,10 @@ final class HealthIngestHealthKitReader {
             }
             return nil
         } catch {
-            if error is CancellationError || Task.isCancelled { return nil }
+            // A timeout is a read error even when the surrounding task is also cancelling.
+            // A plain cancellation is the pass stopping, and is not stored.
+            let timedOut = error is HealthIngestQueryTimeout
+            if !timedOut, error is CancellationError || Task.isCancelled { return nil }
             warning(.healthKit, "Health Ingest \(kind.recordType) backfill failed", error: error)
             recordReadError(recordType: kind.recordType, code: Self.errorCode(error))
             if HealthIngestProtectedData.isDatabaseInaccessible(error) {
@@ -668,6 +790,12 @@ final class HealthIngestHealthKitReader {
         return pendingCursor(recordType)
     }
 
+    private func lastPageSize(for recordType: String) -> Int? {
+        lock.lock()
+        defer { lock.unlock() }
+        return states[recordType]?.lastPageSize
+    }
+
     /// Caller holds `lock`. A completed type keeps its cursor date and is not pending.
     private func pendingCursor(_ recordType: String) -> Date? {
         guard let state = states[recordType], !state.completed else { return nil }
@@ -680,6 +808,9 @@ final class HealthIngestHealthKitReader {
             state.lastPageSize = pageSize
             state.lastErrorCode = nil
             state.completed = completed
+            if !completed, state.readThroughNow != true {
+                state.coveredUntil = max(state.coveredUntil ?? cursor, cursor)
+            }
         }
         persist()
     }

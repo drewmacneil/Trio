@@ -1851,6 +1851,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         guard running, days > 0, let start else { return nil }
         let cursor = health?.oldestPendingCursor(preferences: preferences)
         let frontier = HealthIngestBackfillProgress.frontier(start: start, cursor: cursor, resume: resume)
+        let end = health?.pendingBackfillEnd(preferences: preferences)
         return HealthIngestBackfillProgress.measure(
             start: start,
             frontier: frontier,
@@ -1859,7 +1860,8 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             phase: HealthIngestBackfillPhase.label(
                 uploadsFailing: HealthIngestBackfillPhase.uploadsAreFailing(kind: lockedFailureKind()),
                 healthKitReadHappened: readHealth
-            )
+            ),
+            end: end
         )
     }
 
@@ -1895,7 +1897,8 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             latestRejectReason: log.latestReason,
             rejectGroups: log.groups(),
             backfill: running ? backfillProgress(preferences: prefs) : nil,
-            rewrite: frontier.map { rewriteProgress(frontier: $0) }
+            rewrite: frontier.map { rewriteProgress(frontier: $0) },
+            typeReadErrors: health?.readErrors(preferences: prefs) ?? []
         )
     }
 

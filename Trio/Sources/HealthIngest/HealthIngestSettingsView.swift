@@ -401,6 +401,12 @@ struct HealthIngestSettingsForm: View {
             }
             .font(.footnote)
             .foregroundStyle(.secondary)
+            if let line = status.readErrorLine {
+                Text(line)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 
@@ -885,6 +891,22 @@ struct HealthIngestDiagnosticsScreen: View {
                     HealthIngestWrappingFooter(
                         "The phone keeps the last 200 rejects. Clear removes them here. The server keeps its own history."
                     )
+                }
+            }
+
+            if !status.typeReadErrors.isEmpty {
+                Section {
+                    ForEach(status.typeReadErrors) { error in
+                        LabeledContent(HealthIngestType.displayName(error.recordType)) {
+                            Text("\(error.code)")
+                                .monospacedDigit()
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                } header: {
+                    Text("Read errors")
+                } footer: {
+                    Text("The code stays until that type's next read succeeds. Other types keep moving.")
                 }
             }
 

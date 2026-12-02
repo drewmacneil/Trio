@@ -1,0 +1,458 @@
+{
+  "cases": [
+    {
+      "name": "capacity_cancel_attempt_1_run_failure",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 10,
+          "name": "Check status to decide whether to build",
+          "conclusion": "success",
+          "runner_id": 100,
+          "runner_name": "GitHub Actions 100",
+          "steps": [{"name": "Access", "status": "completed", "conclusion": "success"}]
+        },
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "cancelled",
+          "runner_id": 0,
+          "runner_name": "",
+          "steps": []
+        }
+      ],
+      "annotations": {
+        "11": [
+          {
+            "annotation_level": "failure",
+            "message": "The job was not acquired by Runner of type hosted even after multiple attempts"
+          }
+        ]
+      }
+    },
+    {
+      "name": "capacity_cancel_attempt_1_run_cancelled",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "cancelled",
+          "runner_id": 0,
+          "runner_name": "",
+          "steps": []
+        }
+      ],
+      "annotations": {
+        "11": [
+          {"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}
+        ]
+      }
+    },
+    {
+      "name": "capacity_cancel_attempt_2_waits_20_minutes",
+      "retry": true,
+      "wait_seconds": 1200,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 2},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "prefix not acquired by Runner suffix"}]
+      }
+    },
+    {
+      "name": "capacity_cancel_attempt_3_waits_40_minutes",
+      "retry": true,
+      "wait_seconds": 2400,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 3},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "capacity_cancel_attempt_4_waits_60_minutes",
+      "retry": true,
+      "wait_seconds": 3600,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 4},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "fifth_attempt_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "attempt_limit",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 5},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "null_runner_fields_still_count_as_no_runner",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": null, "runner_name": null, "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "whitespace_runner_name_counts_as_empty",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "capacity_cancel",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "  ", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "successful_run",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "run_conclusion",
+      "run": {"status": "completed", "conclusion": "success", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "success",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [{"name": "Fastlane upload to TestFlight", "status": "completed", "conclusion": "success"}]
+        }
+      ],
+      "annotations": {}
+    },
+    {
+      "name": "nothing_to_build_cancels_the_run_but_skips_build",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "skipped",
+          "runner_id": null,
+          "runner_name": null,
+          "steps": []
+        }
+      ],
+      "annotations": {}
+    },
+    {
+      "name": "compile_or_test_failure",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {"name": "Test synced tree before archive", "status": "completed", "conclusion": "failure"}
+          ]
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "Process completed with exit code 65"}]
+      }
+    },
+    {
+      "name": "signing_failure",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {"name": "Fastlane Build & Archive", "status": "completed", "conclusion": "failure"}
+          ]
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "Error packaging up the application"}]
+      }
+    },
+    {
+      "name": "upload_failure",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {"name": "Fastlane upload to TestFlight", "status": "completed", "conclusion": "failure"}
+          ]
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "manual_cancel_after_steps_ran",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_has_steps",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "cancelled",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {"name": "Set up job", "status": "completed", "conclusion": "success"},
+            {"name": "Select Xcode version", "status": "completed", "conclusion": "cancelled"}
+          ]
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "The operation was canceled."}]
+      }
+    },
+    {
+      "name": "manual_cancel_while_queued_without_the_runner_annotation",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "annotation_missing",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "cancelled",
+          "runner_id": 0,
+          "runner_name": "",
+          "steps": []
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "The operation was canceled."}]
+      }
+    },
+    {
+      "name": "queued_cancel_with_no_annotations",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "annotation_missing",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {}
+    },
+    {
+      "name": "similar_runner_message_does_not_match",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "annotation_missing",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by a self-hosted runner"}]
+      }
+    },
+    {
+      "name": "marker_on_a_different_job_does_not_count",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "annotation_missing",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 9, "name": "Check certificates / Certificates", "conclusion": "success", "runner_id": 4, "runner_name": "GitHub Actions 4", "steps": []},
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "9": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "runner_was_assigned",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_has_runner",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 5, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "runner_name_set_even_if_id_is_zero",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_has_runner",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "GitHub Actions 5", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "any_recorded_step_blocks_retry",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_has_steps",
+      "run": {"status": "completed", "conclusion": "cancelled", "run_attempt": 1},
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "cancelled",
+          "runner_id": 0,
+          "runner_name": "",
+          "steps": [{"name": "Set up job", "status": "completed", "conclusion": "skipped"}]
+        }
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "missing_steps_field_does_not_retry",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_has_steps",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": ""}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "no_build_job",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_job_missing",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 1, "name": "Check status to decide whether to build", "conclusion": "failure", "runner_id": 1, "runner_name": "GitHub Actions 1", "steps": []}
+      ],
+      "annotations": {}
+    },
+    {
+      "name": "two_build_jobs",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_job_missing",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []},
+        {"id": 12, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}],
+        "12": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "run_still_in_progress",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "run_not_finished",
+      "run": {"status": "in_progress", "conclusion": null, "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "timed_out_run_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "run_conclusion",
+      "run": {"status": "completed", "conclusion": "timed_out", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "stale_event_for_an_older_attempt",
+      "expected_attempt": 1,
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "stale_attempt",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 2},
+      "jobs": [
+        {"id": 11, "name": "Build", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "build_name_is_exact",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_job_missing",
+      "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
+      "jobs": [
+        {"id": 11, "name": "Build Trio", "conclusion": "cancelled", "runner_id": 0, "runner_name": "", "steps": []}
+      ],
+      "annotations": {
+        "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    }
+  ]
+}

@@ -1,0 +1,55 @@
+name: Retry Build Trio on runner shortage
+
+# Build Trio's archive job asks for a GitHub-hosted `xcode-27` runner. When
+# that runner is never assigned, GitHub cancels the Build job after about 15
+# minutes with no steps and annotates the check run with
+# "The job was not acquired by Runner of type hosted even after multiple attempts."
+# The workflow run then ends as failure (other jobs already succeeded) or cancelled.
+# This workflow reruns that same run. It does not rerun compile, test, signing,
+# upload, or manual cancels.
+
+on:
+  workflow_run:
+    # `workflows` matches the workflow `name`, not the file name and not the run-name.
+    workflows: ["4. Build Trio"]
+    types:
+      - completed
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+# One retry loop per Build Trio run id. Reruns keep that id, so a second
+# delivery cannot start another loop while the first is still waiting.
+concurrency:
+  group: retry-build-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    name: Retry when the hosted runner was never acquired
+    if: >-
+      github.event.workflow_run.conclusion == 'cancelled' ||
+      github.event.workflow_run.conclusion == 'failure'
+    runs-on: ubuntu-latest
+    # Four backoffs are 10+20+40+60 minutes. Each rerun is polled for at most
+    # 40 minutes. 360 is the hosted-runner job limit and stays above that sum.
+    timeout-minutes: 360
+    steps:
+      # workflow_run checks out the default branch, which is the copy of this
+      # script that was reviewed. Do not check out the Build Trio head SHA.
+      - name: Checkout retry script
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+          fetch-depth: 1
+
+      - name: Rerun capacity cancellations
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RETRY_RUN_ID: ${{ github.event.workflow_run.id }}
+          RETRY_EVENT_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          RETRY_REPO: ${{ github.repository }}
+          PYTHONUNBUFFERED: "1"
+        run: python3 -u .github/scripts/retry_build.py

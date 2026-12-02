@@ -343,6 +343,11 @@ struct HealthIngestSettingsForm: View {
                 Text("Resumes when iPhone is unlocked")
                     .fixedSize(horizontal: false, vertical: true)
             }
+            if !status.showsProgressPhase, let line = status.readErrorLine {
+                Text(line)
+                    .foregroundStyle(.red)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             HealthIngestLastSuccessLine(date: status.lastSuccess)
         }
         .font(.footnote)

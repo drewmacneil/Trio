@@ -3928,11 +3928,21 @@ import Testing
         _ = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 1, sink: { _ in })
         let bounded = try #require(queries.sampleFormats.first)
         queries.sampleFormats.removeAll()
-        // The bounded page was empty, so that type is finished through its end.
-        // Reading through now is a larger window and has to query again.
+        // The bounded page was empty, so heart is finished through its end.
+        // Reading through now is a larger window and starts at that covered edge.
+        // Resting heart rate and HRV are still earlier in the same category, and
+        // the pass reads the oldest cursor first, so heart is the third page.
         reader.beginBackfill(since: since, preferences: preferences)
-        _ = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 1, sink: { _ in })
+        _ = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 3, sink: { _ in })
         let open = try #require(queries.sampleFormats.first)
+        let covered = since.addingTimeInterval(1_000)
+        let chunk = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
+        let expected = HKQuery.predicateForSamples(
+            withStart: covered,
+            end: covered.addingTimeInterval(chunk),
+            options: .strictStartDate
+        ).predicateFormat
+        #expect(open == expected)
         #expect(open != bounded)
     }
 
@@ -3957,6 +3967,8 @@ import Testing
             end: since.addingTimeInterval(1_300)
         )
         queries.pages = [[first, second]]
+        // The open window ends inside the shared chunk, so the empty page is the last one.
+        reader.backfillStateNow = since.addingTimeInterval(2 * 24 * 3600)
         reader.beginBackfill(since: since, preferences: preferences)
         var sunk = 0
         let shortPage = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 1, sink: { records in
@@ -4244,7 +4256,7 @@ import Testing
         queries.predicates.removeAll()
         let read = await reader.backfill(preferences: preferences(only: .workouts), pageLimit: 10, maxPages: 1, sink: { _ in })
         #expect(read.isEmpty)
-        let chunkEnd = window.addingTimeInterval(HealthIngestBackfillPage.workoutChunk)
+        let chunkEnd = window.addingTimeInterval(HealthIngestBackfillRead.spec(for: HealthIngestType.workout).chunk)
         let bounded = HKQuery.predicateForSamples(withStart: window, end: chunkEnd, options: .strictStartDate)
         let unbounded = HKQuery.predicateForSamples(withStart: window, end: nil, options: .strictStartDate)
         let predicate = try #require(queries.predicates.first)
@@ -4266,7 +4278,7 @@ import Testing
         reader.beginBackfill(since: since, preferences: preferences(only: .workouts))
         let read = await reader.backfill(preferences: preferences(only: .workouts), pageLimit: 10, maxPages: 1, sink: { _ in })
         #expect(read.isEmpty)
-        let chunkEnd = since.addingTimeInterval(HealthIngestBackfillPage.workoutChunk)
+        let chunkEnd = since.addingTimeInterval(HealthIngestBackfillRead.spec(for: HealthIngestType.workout).chunk)
         #expect(disk.loadCursors()[HealthIngestType.workout] == chunkEnd)
         #expect(disk.loadBackfillState()?.types[HealthIngestType.workout]?.completed == false)
         let bounded = HKQuery.predicateForSamples(withStart: since, end: chunkEnd, options: .strictStartDate)
@@ -4351,6 +4363,230 @@ import Testing
         #expect(progress.rowsSent == 20)
     }
 
+    @Test func everyBackfillTypeUsesTheSharedChunkedReader() async throws {
+        let kinds = HealthIngestHealthKitReader.backfillKinds()
+        #expect(kinds.map(\.recordType).count == Set(kinds.map(\.recordType)).count)
+        #expect(!kinds.isEmpty)
+        for kind in kinds {
+            #expect(HealthIngestBackfillRead.specs[kind.recordType] != nil)
+        }
+        #expect(HealthIngestBackfillRead.spec(for: "not-a-type") == HealthIngestBackfillRead.fallback)
+
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = since.addingTimeInterval(Double(HealthIngestHorizon.days) * 24 * 3600)
+        let disk = try makeDisk()
+        let queries = ChunkedBackfillQueries()
+        let reader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: disk, queries: queries)
+        reader.protectedDataOverride = true
+        reader.backfillStateNow = now
+        reader.beginBackfill(since: since, preferences: .initial)
+        let read = await reader.backfill(
+            preferences: .initial,
+            pageLimit: 20,
+            maxPages: kinds.count,
+            sink: { _ in }
+        )
+        #expect(read.isEmpty)
+        #expect(queries.calls.count == kinds.count)
+        for kind in kinds {
+            let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
+            let page = HealthIngestBackfillPage.query(cursor: since, until: nil, now: now, chunk: spec.chunk)
+            let expected = HKQuery.predicateForSamples(withStart: since, end: page.end, options: .strictStartDate)
+            let call = try #require(queries.calls.first { $0.identifier == kind.sampleIdentifier })
+            #expect(call.predicate.predicateFormat == expected.predicateFormat)
+            #expect(call.timeout == spec.timeout)
+            #expect(disk.loadCursors()[kind.recordType] == page.emptyAdvance)
+            #expect(disk.loadBackfillState()?.types[kind.recordType]?.completed == false)
+        }
+    }
+
+    @Test func emptyChunkAdvancesAndAFullPageDoesNotSkip() async throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = since.addingTimeInterval(Double(HealthIngestHorizon.days) * 24 * 3600)
+        let chunk = HealthIngestBackfillRead.spec(for: HealthIngestType.exerciseMinutes).chunk
+        let disk = try makeDisk()
+        let queries = ChunkedBackfillQueries()
+        let reader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: disk, queries: queries)
+        reader.protectedDataOverride = true
+        reader.backfillStateNow = now
+        let activity = preferences(only: .activity)
+        let heartOnly = preferences(only: .heart)
+        reader.beginBackfill(since: since, until: now, preferences: activity)
+
+        let first = await reader.backfill(preferences: activity, pageLimit: 10, maxPages: 2, sink: { _ in })
+        #expect(first.isEmpty)
+        #expect(disk.loadCursors()[HealthIngestType.exerciseMinutes] == since.addingTimeInterval(chunk))
+        #expect(disk.loadCursors()[HealthIngestType.activeEnergy] == since.addingTimeInterval(chunk))
+        #expect(disk.loadBackfillState()?.types[HealthIngestType.exerciseMinutes]?.completed == false)
+
+        let second = await reader.backfill(preferences: activity, pageLimit: 10, maxPages: 2, sink: { _ in })
+        #expect(second.isEmpty)
+        #expect(disk.loadCursors()[HealthIngestType.exerciseMinutes] == since.addingTimeInterval(chunk * 2))
+        #expect(disk.loadBackfillState()?.types[HealthIngestType.exerciseMinutes]?.completed == false)
+
+        let heart = try #require(HKQuantityType.quantityType(forIdentifier: .heartRate))
+        let samples = (0 ..< 3).map { index in
+            HKQuantitySample(
+                type: heart,
+                quantity: HKQuantity(unit: HKUnit.count().unitDivided(by: .minute()), doubleValue: 70),
+                start: since.addingTimeInterval(Double(index + 1) * 10),
+                end: since.addingTimeInterval(Double(index + 1) * 10)
+            )
+        }
+        queries.samplesByIdentifier[heart.identifier] = samples
+        let heartDisk = try makeDisk()
+        let heartQueries = ChunkedBackfillQueries()
+        heartQueries.samplesByIdentifier = queries.samplesByIdentifier
+        let heartReader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: heartDisk, queries: heartQueries)
+        heartReader.protectedDataOverride = true
+        heartReader.backfillStateNow = now
+        heartReader.beginBackfill(since: since, until: now, preferences: heartOnly)
+        var sunk = 0
+        let full = await heartReader.backfill(
+            preferences: heartOnly,
+            pageLimit: samples.count,
+            maxPages: 1,
+            sink: { records in sunk += records.count }
+        )
+        #expect(full.isEmpty)
+        #expect(sunk == samples.count)
+        let heartChunk = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
+        #expect(heartDisk.loadCursors()[HealthIngestType.heartRate] == samples.last?.startDate)
+        #expect(heartDisk.loadCursors()[HealthIngestType.heartRate] != since.addingTimeInterval(heartChunk))
+        #expect(heartDisk.loadBackfillState()?.types[HealthIngestType.heartRate]?.completed == false)
+    }
+
+    @Test func timeoutDoesNotStarveTheNextTypeAndTheErrorIsShown() async throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = since.addingTimeInterval(Double(HealthIngestHorizon.days) * 24 * 3600)
+        let workout = HKWorkoutType.workoutType()
+        let active = try #require(HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned))
+        let exercise = try #require(HKQuantityType.quantityType(forIdentifier: .appleExerciseTime))
+        let queries = ChunkedBackfillQueries()
+        queries.failIdentifiers = [workout.identifier, active.identifier]
+        let disk = try makeDisk()
+        let reader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: disk, queries: queries)
+        reader.protectedDataOverride = true
+        reader.backfillStateNow = now
+        let preferences = preferences(Set([.workouts, .activity]))
+        reader.beginBackfill(since: since, until: now, preferences: preferences)
+        let failures = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 1, sink: { _ in })
+        #expect(failures.allSatisfy { $0.kind == .read })
+        #expect(failures.count == 2)
+        let exerciseChunk = HealthIngestBackfillRead.spec(for: HealthIngestType.exerciseMinutes).chunk
+        #expect(disk.loadCursors()[HealthIngestType.exerciseMinutes] == since.addingTimeInterval(exerciseChunk))
+        #expect(disk.loadCursors()[HealthIngestType.workout] == since)
+        #expect(disk.loadCursors()[HealthIngestType.activeEnergy] == since)
+        let state = disk.loadBackfillState()?.types
+        #expect(state?[HealthIngestType.workout]?.lastErrorCode == HealthIngestBackfillErrorCode.timedOut)
+        #expect(state?[HealthIngestType.activeEnergy]?.lastErrorCode == HealthIngestBackfillErrorCode.timedOut)
+        #expect(state?[HealthIngestType.exerciseMinutes]?.lastErrorCode == nil)
+
+        queries.failIdentifiers = [exercise.identifier]
+        let again = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 3, sink: { _ in })
+        #expect(again.contains { $0.kind == .read && $0.message.contains(HealthIngestType.exerciseMinutes) })
+        #expect(disk.loadCursors()[HealthIngestType.exerciseMinutes] == since.addingTimeInterval(exerciseChunk))
+        #expect(
+            disk.loadBackfillState()?.types[HealthIngestType.exerciseMinutes]?.lastErrorCode
+                == HealthIngestBackfillErrorCode.timedOut
+        )
+        let errors = reader.readErrors(preferences: preferences)
+        #expect(errors.contains {
+            $0.recordType == HealthIngestType.exerciseMinutes && $0.code == HealthIngestBackfillErrorCode.timedOut
+        })
+        let status = HealthIngestStatus(
+            backfillRunning: true,
+            backfill: HealthIngestBackfillProgress(
+                days: HealthIngestHorizon.days,
+                day: 1,
+                rowsSent: 0,
+                phase: HealthIngestBackfillPhase.readingHealthSamples,
+                fraction: 0
+            ),
+            typeReadErrors: errors
+        )
+        #expect(status.showsProgressPhase)
+        #expect(status.readErrorLine?.contains("Exercise minutes") == true)
+        #expect(status.readErrorLine?.contains("\(HealthIngestBackfillErrorCode.timedOut)") == true)
+        #expect(!status.typeReadErrors.isEmpty)
+    }
+
+    @Test func finishedTypeResumesFromCoverageAndTheDayCounterAdvances() throws {
+        let window = Date(timeIntervalSince1970: 1_700_000_000)
+        let covered = window.addingTimeInterval(40 * 24 * 3600)
+        let until = window.addingTimeInterval(Double(HealthIngestHorizon.days) * 24 * 3600)
+        let disk = try makeDisk()
+        disk.saveBackfillState(
+            HealthIngestBackfillStateFile(
+                version: 3,
+                types: [
+                    HealthIngestType.workout: HealthIngestTypeBackfillState(
+                        cursor: window,
+                        lastPageSize: nil,
+                        lastErrorCode: nil,
+                        completed: false,
+                        windowStart: window,
+                        coveredUntil: until
+                    ),
+                    HealthIngestType.exerciseMinutes: HealthIngestTypeBackfillState(
+                        cursor: window,
+                        lastPageSize: 4,
+                        lastErrorCode: nil,
+                        completed: false,
+                        windowStart: window,
+                        coveredUntil: covered
+                    ),
+                    HealthIngestType.heartRate: HealthIngestTypeBackfillState(
+                        cursor: covered,
+                        lastPageSize: 8,
+                        lastErrorCode: nil,
+                        completed: false,
+                        windowStart: window,
+                        coveredUntil: covered
+                    )
+                ]
+            )
+        )
+        disk.saveBackfillUntils([
+            HealthIngestType.workout: until,
+            HealthIngestType.exerciseMinutes: until,
+            HealthIngestType.heartRate: until
+        ])
+        disk.saveCursors([
+            HealthIngestType.workout: window,
+            HealthIngestType.exerciseMinutes: window,
+            HealthIngestType.heartRate: covered
+        ])
+        disk.saveBackfillProgress(
+            HealthIngestPersistedBackfill(
+                days: HealthIngestHorizon.days,
+                windowStart: window,
+                rowsSent: 20,
+                chosenDays: HealthIngestHorizon.days,
+                active: true
+            )
+        )
+        let reader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: disk)
+        let oldest = reader.oldestPendingCursor(preferences: .initial)
+        let file = try #require(disk.loadBackfillState())
+        #expect(file.version == HealthIngestBackfillStateMigration.currentVersion)
+        #expect(file.types[HealthIngestType.workout]?.completed == true)
+        #expect(file.types[HealthIngestType.workout]?.coveredUntil == until)
+        #expect(file.types[HealthIngestType.exerciseMinutes]?.completed == false)
+        #expect(file.types[HealthIngestType.exerciseMinutes]?.cursor == covered)
+        #expect(file.types[HealthIngestType.heartRate]?.cursor == covered)
+        #expect(oldest == covered)
+
+        var preferences = HealthIngestPreferences.initial
+        preferences.enabled = true
+        preferences.baseURL = "https://example.ts.net"
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: preferences)
+        let progress = try #require(uploader.publishRelaunchStatus().backfill)
+        #expect(progress.day > 1)
+        #expect(progress.day == 41)
+        #expect(progress.days == HealthIngestHorizon.days)
+    }
+
     private func preferences(only category: HealthIngestCategory) -> HealthIngestPreferences {
         preferences(Set([category]))
     }
@@ -4366,6 +4602,41 @@ import Testing
             deviceID: HealthIngestWire.defaultDeviceID,
             categories: categories
         )
+    }
+}
+
+private final class ChunkedBackfillQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+    struct Call {
+        var identifier: String
+        var predicate: NSPredicate
+        var timeout: TimeInterval
+    }
+
+    var failIdentifiers: Set<String> = []
+    var samplesByIdentifier: [String: [HKSample]] = [:]
+    private(set) var calls: [Call] = []
+
+    func samples(
+        type: HKSampleType,
+        predicate: NSPredicate,
+        limit _: Int,
+        timeout: TimeInterval
+    ) async throws -> [HKSample] {
+        calls.append(Call(identifier: type.identifier, predicate: predicate, timeout: timeout))
+        if failIdentifiers.contains(type.identifier) {
+            throw HealthIngestQueryTimeout()
+        }
+        return samplesByIdentifier[type.identifier] ?? []
+    }
+
+    func anchored(
+        type _: HKSampleType,
+        predicate _: NSPredicate?,
+        anchor _: HKQueryAnchor?,
+        limit _: Int,
+        timeout _: TimeInterval
+    ) async throws -> (samples: [HKSample], anchor: HKQueryAnchor?) {
+        ([], nil)
     }
 }
 

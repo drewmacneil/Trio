@@ -227,6 +227,15 @@ struct HealthIngestFailure: Equatable {
     var message: String
 }
 
+/// A HealthKit read that failed for one type and left the others moving.
+/// `code` is `HealthIngestTypeBackfillState.lastErrorCode`. The display line is built
+/// from these fields. It is not parsed back into them.
+struct HealthIngestTypeReadError: Equatable, Identifiable {
+    var recordType: String
+    var code: Int
+    var id: String { recordType }
+}
+
 struct HealthIngestBackfillProgress: Equatable {
     var days: Int
     var day: Int
@@ -245,11 +254,25 @@ struct HealthIngestBackfillProgress: Equatable {
         return cursor ?? resume ?? start
     }
 
-    static func measure(start: Date, frontier: Date, days: Int, rowsSent: Int, phase: String) -> HealthIngestBackfillProgress {
+    /// `end` is the exclusive end of this pass. A 365-day History request that
+    /// stops at the already-uploaded edge uses that edge, so reaching it is complete.
+    /// Omitting `end` scales across `days`.
+    static func measure(
+        start: Date,
+        frontier: Date,
+        days: Int,
+        rowsSent: Int,
+        phase: String,
+        end: Date? = nil
+    ) -> HealthIngestBackfillProgress {
         let elapsed = max(0, frontier.timeIntervalSince(start))
-        let total = Double(max(days, 1)) * 24 * 3600
-        let day = min(max(days, 1), max(1, Int(elapsed / (24 * 3600)) + 1))
-        let fraction = min(1, elapsed / total)
+        let nominal = Double(max(days, 1)) * 24 * 3600
+        let span = end.flatMap { bound in bound > start ? bound.timeIntervalSince(start) : nil } ?? nominal
+        let fraction = min(1, elapsed / span)
+        let dayLength = span / Double(max(days, 1))
+        let day = fraction >= 1
+            ? max(days, 1)
+            : min(max(days, 1), max(1, Int(elapsed / dayLength) + 1))
         return HealthIngestBackfillProgress(
             days: days,
             day: day,
@@ -362,6 +385,19 @@ struct HealthIngestStatus: Equatable {
     /// Core Data rewind progress. Shown with the same card as `backfill`.
     /// Nil once `historicalResume` has been cleared.
     var rewrite: HealthIngestBackfillProgress? = nil
+    /// Per-type HealthKit read failures still open. Empty when every pending type
+    /// last read successfully.
+    var typeReadErrors: [HealthIngestTypeReadError] = []
+
+    /// Card line for `typeReadErrors`. The number is the stored code.
+    var readErrorLine: String? {
+        guard let first = typeReadErrors.first else { return nil }
+        let name = HealthIngestType.displayName(first.recordType)
+        if typeReadErrors.count == 1 {
+            return "\(name) read error \(first.code)"
+        }
+        return "\(name) read error \(first.code) · \(typeReadErrors.count) types"
+    }
 
     static let rewritingTitle = "Rewriting"
     static let rewritingPhase = "Rewriting stored Trio history"

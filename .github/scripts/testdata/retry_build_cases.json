@@ -217,7 +217,7 @@
       "name": "upload_failure",
       "retry": false,
       "wait_seconds": 0,
-      "reason": "build_conclusion",
+      "reason": "upload_log_missing",
       "run": {"status": "completed", "conclusion": "failure", "run_attempt": 1},
       "jobs": [
         {
@@ -452,6 +452,666 @@
       ],
       "annotations": {
         "11": [{"message": "The job was not acquired by Runner of type hosted even after multiple attempts"}]
+      }
+    },
+    {
+      "name": "upload_network_attempt_1",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_attempt_2_waits_20_minutes",
+      "retry": true,
+      "wait_seconds": 1200,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 2
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_attempt_3_waits_40_minutes",
+      "retry": true,
+      "wait_seconds": 2400,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 3
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_attempt_4_waits_60_minutes",
+      "retry": true,
+      "wait_seconds": 3600,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 4
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_fifth_attempt_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "attempt_limit",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 5
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_timeout_1001",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "Error Domain=NSURLErrorDomain Code=-1001 \"The request timed out.\"\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_network_connection_lost_1005",
+      "retry": true,
+      "wait_seconds": 600,
+      "reason": "upload_network",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "Error Domain=NSURLErrorDomain Code=-1005 \"The network connection was lost.\"\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_failure_non_transient",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "upload_not_transient",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[!] Error uploading ipa file:\nThe call to the altool completed with a non-zero exit status: 1. This indicates a failure.\nAuthentication credentials are missing or invalid.\n"
+      }
+    },
+    {
+      "name": "upload_duplicate_build_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "duplicate_build",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[!] Error uploading ipa file:\nRedundant Binary Upload. You've already uploaded a build with build number '100'.\n"
+      }
+    },
+    {
+      "name": "upload_network_plus_duplicate_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "duplicate_build",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\nRedundant Binary Upload. You've already uploaded a build with build number '100'.\n"
+      }
+    },
+    {
+      "name": "archive_failure_is_not_retried_even_with_network_log",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "skipped"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "compile_failure_with_network_text_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "skipped"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "upload_and_another_failed_step_is_not_retried",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "build_conclusion",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "failure"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "11": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
+      }
+    },
+    {
+      "name": "network_log_on_a_different_job_does_not_count",
+      "retry": false,
+      "wait_seconds": 0,
+      "reason": "upload_log_missing",
+      "run": {
+        "status": "completed",
+        "conclusion": "failure",
+        "run_attempt": 1
+      },
+      "jobs": [
+        {
+          "id": 11,
+          "name": "Build",
+          "conclusion": "failure",
+          "runner_id": 5,
+          "runner_name": "GitHub Actions 5",
+          "steps": [
+            {
+              "name": "Set up job",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Test synced tree before archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane Build & Archive",
+              "status": "completed",
+              "conclusion": "success"
+            },
+            {
+              "name": "Fastlane upload to TestFlight",
+              "status": "completed",
+              "conclusion": "failure"
+            },
+            {
+              "name": "Upload build log, IPA and Symbol artifacts",
+              "status": "completed",
+              "conclusion": "success"
+            }
+          ]
+        }
+      ],
+      "logs": {
+        "9": "[altool] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)\nError Domain=NSURLErrorDomain Code=-1009 \"The Internet connection appears to be offline.\"\n_NSURLErrorNWPathKey : unsatisfied (No network route)\n[altool.main] ExitFailure (31)\n[!] Error uploading ipa file:\n"
       }
     }
   ]

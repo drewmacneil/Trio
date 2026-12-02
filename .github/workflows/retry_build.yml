@@ -1,12 +1,26 @@
-name: Retry Build Trio on runner shortage
+name: Retry Build Trio on runner shortage or TestFlight network failure
 
-# Build Trio's archive job asks for a GitHub-hosted `xcode-27` runner. When
-# that runner is never assigned, GitHub cancels the Build job after about 15
-# minutes with no steps and annotates the check run with
-# "The job was not acquired by Runner of type hosted even after multiple attempts."
-# The workflow run then ends as failure (other jobs already succeeded) or cancelled.
-# This workflow reruns that same run. It does not rerun compile, test, signing,
-# upload, or manual cancels.
+# Two retryable failures, sharing one attempt cap and the same backoff:
+#
+# 1. Runner shortage. The archive job asks for a GitHub-hosted `xcode-27`
+#    runner. When that runner is never assigned, GitHub cancels the Build job
+#    after about 15 minutes with no steps and annotates the check run with
+#    "The job was not acquired by Runner of type hosted even after multiple
+#    attempts." The workflow run then ends as failure (other jobs already
+#    succeeded) or cancelled. This is rerun with `gh run rerun`.
+#
+# 2. Transient TestFlight upload network errors. Compile and archive
+#    succeeded, but the "Fastlane upload to TestFlight" step failed, and the
+#    job log matches a narrow NSURLError / altool offline pattern (for
+#    example -1009, "The Internet connection appears to be offline", or
+#    "No network route"). This is rerun with `gh run rerun --failed` so the
+#    earlier sync and certificate jobs are not repeated. Duplicate or
+#    already-uploaded build numbers, and any other upload, compile, test,
+#    or signing failure, are not retried.
+#
+# `run_attempt` starts at 1. Each rerun keeps the same run id and increments
+# `run_attempt`. Attempts 1-4 wait 10/20/40/60 minutes. Attempt 5 is not
+# retried, so one original run is rerun at most four times across both causes.
 
 on:
   workflow_run:
@@ -16,6 +30,7 @@ on:
       - completed
 
 permissions:
+  # write includes reading workflow runs, jobs, and job logs, and rerunning.
   actions: write
   checks: read
   contents: read
@@ -28,13 +43,15 @@ concurrency:
 
 jobs:
   retry:
-    name: Retry when the hosted runner was never acquired
+    name: Retry capacity cancels and transient TestFlight upload failures
     if: >-
       github.event.workflow_run.conclusion == 'cancelled' ||
       github.event.workflow_run.conclusion == 'failure'
     runs-on: ubuntu-latest
-    # Four backoffs are 10+20+40+60 minutes. Each rerun is polled for at most
-    # 40 minutes. 360 is the hosted-runner job limit and stays above that sum.
+    # Four backoffs are 10+20+40+60 minutes. Each capacity-cancel rerun is
+    # polled for at most 40 minutes. 360 is the hosted-runner job limit and
+    # stays above that sum. Upload retries return once the next attempt has
+    # started; a later completion event handles a repeated network failure.
     timeout-minutes: 360
     steps:
       # workflow_run checks out the default branch, which is the copy of this
@@ -45,7 +62,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 1
 
-      - name: Rerun capacity cancellations
+      - name: Rerun eligible Build Trio failures
         env:
           GH_TOKEN: ${{ github.token }}
           RETRY_RUN_ID: ${{ github.event.workflow_run.id }}

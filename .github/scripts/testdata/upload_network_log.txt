@@ -1,0 +1,66 @@
+[17:36:30]: [altool] Running altool at path '/Applications/Xcode_27.app/Contents/SharedFrameworks/ContentDelivery.framework/Resources/altool'...
+
+[17:36:30]: [altool] 
+
+[17:36:30]: [altool] 2026-12-02 17:36:30.620 ERROR: [ContentDelivery.Uploader.REDACTED] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)
+
+[17:36:30]: [altool]    _kCFStreamErrorCodeKey : 50
+
+[17:36:30]: [altool]    NSUnderlyingError : The operation couldn’t be completed. (kCFErrorDomainCFNetwork error -1009.) (-1009)
+
+[17:36:30]: [altool]       _kCFStreamErrorDomainKey : 1
+
+[17:36:30]: [altool]       _kCFStreamErrorCodeKey : 50
+
+[17:36:30]: [altool]       _NSURLErrorNWResolutionReportKey : Resolved 0 endpoints in 1ms using unknown from cache
+
+[17:36:30]: [altool]       _NSURLErrorNWPathKey : unsatisfied (No network route)
+
+[17:36:30]: [altool]    _NSURLErrorFailingURLSessionTaskErrorKey : LocalDownloadTask <REDACTED>.<43>
+
+[17:36:30]: [altool]    _NSURLErrorRelatedURLSessionTaskErrorKey : (
+
+[17:36:30]: [altool]     "LocalDownloadTask <REDACTED>.<43>"
+
+[17:36:30]: [altool] )
+
+[17:36:30]: [altool]    NSErrorFailingURLStringKey : https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED
+
+[17:36:30]: [altool]    NSErrorFailingURLKey : https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED
+
+[17:36:30]: [altool]    _kCFStreamErrorDomainKey : 1
+
+[17:36:30]: [altool] 2026-12-02 17:36:30.621 ERROR: [ContentDelivery.Uploader.REDACTED] GET UPLOAD STATE (ASSET_DESCRIPTION): error: Error Domain=NSURLErrorDomain Code=-1009 "The Internet connection appears to be offline." UserInfo={NSUnderlyingError=0xREDACTED {Error Domain=kCFErrorDomainCFNetwork Code=-1009 "(null)" UserInfo={_kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, _NSURLErrorNWResolutionReportKey=Resolved 0 endpoints in 1ms using unknown from cache, _NSURLErrorNWPathKey=unsatisfied (No network route)}}, NSErrorFailingURLStringKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED, NSErrorFailingURLKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED, _kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, NSLocalizedDescription=The Internet connection appears to be offline.}
+
+[17:36:30]: [altool] 2026-12-02 17:36:30.622 ERROR: [ContentDelivery.Uploader.REDACTED] GET UPLOAD STATE (ASSET_DESCRIPTION): Did not receive a response.
+
+[17:36:30]: [altool] 2026-12-02 17:36:30.640 ERROR: [ContentDelivery.Uploader.REDACTED] Download task 44 failed with error: The Internet connection appears to be offline. (-1009)
+
+[17:36:30]: [altool]    _kCFStreamErrorCodeKey : 50
+
+[17:36:30]: [altool]    NSUnderlyingError : The operation couldn’t be completed. (kCFErrorDomainCFNetwork error -1009.) (-1009)
+
+[17:36:30]: [altool]       _kCFStreamErrorDomainKey : 1
+
+[17:36:30]: [altool]       _kCFStreamErrorCodeKey : 50
+
+[!] Error uploading ipa file: 
+| Step | Action                    | Time (in s) |
+ [Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] Download task 43 failed with error: The Internet connection appears to be offline. (-1009)
++------+---------------------------+-------------+
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] GET UPLOAD STATE (ASSET_DESCRIPTION): error: Error Domain=NSURLErrorDomain Code=-1009 "The Internet connection appears to be offline." UserInfo={NSUnderlyingError=0xREDACTED {Error Domain=kCFErrorDomainCFNetwork Code=-1009 "(null)" UserInfo={_kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, _NSURLErrorNWResolutionReportKey=Resolved 0 endpoints in 1ms using unknown from cache, _NSURLErrorNWPathKey=unsatisfied (No network route)}}, NSErrorFailingURLStringKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED, NSErrorFailingURLKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles/REDACTED, _kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, NSLocalizedDescription=The Internet connection appears to be offline.}
+| 1    | default_platform          | 0           |
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] GET UPLOAD STATE (ASSET_DESCRIPTION): Did not receive a response.
+| 2    | app_store_connect_api_key | 0           |
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] Download task 44 failed with error: The Internet connection appears to be offline. (-1009)
+| 3    | git_branch                | 0           |
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] RETRIEVE UPLOAD OPERATIONS (ASSET_UPLOAD): error: Error Domain=NSURLErrorDomain Code=-1009 "The Internet connection appears to be offline." UserInfo={NSUnderlyingError=0xREDACTED {Error Domain=kCFErrorDomainCFNetwork Code=-1009 "(null)" UserInfo={_kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, _NSURLErrorNWResolutionReportKey=Resolved 0 endpoints in 1ms using unknown from cache, _NSURLErrorNWPathKey=unsatisfied (No network route)}}, NSErrorFailingURLStringKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles, NSErrorFailingURLKey=https://api.appstoreconnect.apple.com/v1/buildUploadFiles, _kCFStreamErrorDomainKey=1, _kCFStreamErrorCodeKey=50, NSLocalizedDescription=The Internet connection appears to be offline.}
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] RETRIEVE UPLOAD OPERATIONS (ASSET_UPLOAD): Did not receive a response.
+[Application Loader Error Output]: [ContentDelivery.Uploader.REDACTED] 
+[Application Loader Error Output]: [altool.REDACTED] The Internet connection appears to be offline. (-1009)
+[Application Loader Error Output]: [altool.main] ExitFailure (31)
+[Application Loader Error Output]: The call to the altool completed with a non-zero exit status: 1. This indicates a failure.
+| 4    | last_git_commit           | 0           |
+| 💥   | upload_to_testflight      | 325         |
++------+---------------------------+-------------+
+

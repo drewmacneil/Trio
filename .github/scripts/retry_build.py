@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Retry a Build Trio run that GitHub cancelled before assigning a hosted runner.
+"""Retry a Build Trio run after a hosted-runner cancel or a transient upload error.
 
-The decision function is pure: a run snapshot (the run, its jobs, and the
-Build job's check-run annotations) plus the attempt we believe we are looking
-at. The workflow calls the orchestration loop, which uses the GitHub CLI.
+The decision function is pure: a run snapshot (the run, its jobs, the Build
+job's check-run annotations, and, when needed, that job's logs) plus the
+attempt we believe we are looking at. The workflow calls the orchestration
+loop, which uses the GitHub CLI.
 
-A retry is allowed only when all of the following are true:
+A capacity-cancel retry is allowed only when all of the following are true:
 
 - the run has finished with conclusion ``cancelled`` or ``failure``
 - there is exactly one job named ``Build``
@@ -15,15 +16,30 @@ A retry is allowed only when all of the following are true:
 - one of its check-run annotations contains ``not acquired by Runner``
 - ``run_attempt`` is 1, 2, 3, or 4
 
-``run_attempt`` starts at 1. ``gh run rerun`` keeps the same run id and
-increments ``run_attempt``. The wait before rerunning attempt 1/2/3/4 is
-10/20/40/60 minutes. Attempt 5 is not retried, so one original run is rerun
-at most four times.
+A TestFlight upload-network retry is allowed only when all of the following
+are true:
+
+- the run has finished with conclusion ``cancelled`` or ``failure``
+- there is exactly one job named ``Build``
+- that job's conclusion is ``failure``
+- the only failed step is ``Fastlane upload to TestFlight``
+- ``Fastlane Build & Archive``, if present, succeeded
+- the job log matches a narrow transient-network pattern
+- the job log does not show a duplicate or already-uploaded build number
+- ``run_attempt`` is 1, 2, 3, or 4
+
+``run_attempt`` starts at 1 and is shared across both causes. ``gh run rerun``
+keeps the same run id and increments ``run_attempt``. Capacity cancels use a
+full rerun. Upload network failures use ``gh run rerun --failed`` so earlier
+successful jobs are not repeated. The wait before rerunning attempt 1/2/3/4
+is 10/20/40/60 minutes. Attempt 5 is not retried, so one original run is
+rerun at most four times.
 """
 
 from __future__ import annotations
 
 import argparse
+import io
 import json
 import os
 import re
@@ -33,12 +49,15 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+import zipfile
+from dataclasses import dataclass, field
 from typing import Callable, Dict, List, Mapping, Optional, Sequence
 
 
 CAPACITY_MARK = "not acquired by Runner"
 BUILD_JOB_NAME = "Build"
+UPLOAD_STEP_NAME = "Fastlane upload to TestFlight"
+ARCHIVE_STEP_NAME = "Fastlane Build & Archive"
 # Minutes before rerunning the attempt that just failed: 10, 20, 40, 60.
 WAIT_SECONDS = {1: 10 * 60, 2: 20 * 60, 3: 40 * 60, 4: 60 * 60}
 MAX_ATTEMPTS_TO_RETRY = 4
@@ -52,6 +71,43 @@ MAX_POLLS = 120
 API_ROOT = "https://api.github.com"
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 RunCommand = Callable[[Sequence[str]], str]
+RawCommand = Callable[[Sequence[str]], bytes]
+
+# Narrow altool / NSURLError markers. Do not match a bare number, so a compile
+# or signing log cannot trip a retry.
+TRANSIENT_NETWORK_PATTERNS = (
+    re.compile(r"The Internet connection appears to be offline"),
+    re.compile(r"No network route"),
+    re.compile(r"NSURLErrorDomain Code=-1009"),
+    re.compile(r"NSURLErrorDomain Code=-1001"),
+    re.compile(r"NSURLErrorDomain Code=-1005"),
+    re.compile(r"kCFErrorDomainCFNetwork(?: error)? -1009"),
+    re.compile(r"kCFErrorDomainCFNetwork(?: error)? -1001"),
+    re.compile(r"kCFErrorDomainCFNetwork(?: error)? -1005"),
+    re.compile(r"\(\s*-1009\s*\)"),
+    re.compile(r"The request timed out"),
+    re.compile(r"The network connection was lost"),
+)
+
+# App Store "this build is already on TestFlight" errors. A retry can collide
+# if the first upload partially registered the build number.
+DUPLICATE_BUILD_PATTERNS = (
+    re.compile(r"Redundant Binary Upload", re.I),
+    re.compile(r"already uploaded a build", re.I),
+    re.compile(r"already been uploaded", re.I),
+    re.compile(r"software binary already exists", re.I),
+    re.compile(r"bundle version must be higher", re.I),
+    re.compile(r"A build already exists", re.I),
+    re.compile(r"duplicate (?:build|binary|version)", re.I),
+    re.compile(
+        r"build number .+(?:has already|already (?:been )?(?:used|uploaded|exists))",
+        re.I,
+    ),
+    re.compile(
+        r"The provided entity includes an attribute with a value that has already been used",
+        re.I,
+    ),
+)
 
 
 @dataclass(frozen=True)
@@ -67,6 +123,7 @@ class Snapshot:
     run: Mapping[str, object]
     jobs: Sequence[Mapping[str, object]]
     annotations_by_job_id: Mapping[str, Sequence[Mapping[str, object]]]
+    logs_by_job_id: Mapping[str, str] = field(default_factory=dict)
 
 
 class GitHubError(RuntimeError):
@@ -123,6 +180,93 @@ def _steps_empty(job: Mapping[str, object]) -> bool:
     return isinstance(steps, list) and len(steps) == 0
 
 
+def _failed_steps(job: Mapping[str, object]) -> List[Mapping[str, object]]:
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return []
+    return [
+        step
+        for step in steps
+        if isinstance(step, Mapping) and step.get("conclusion") == "failure"
+    ]
+
+
+def is_failed_testflight_upload(job: Mapping[str, object]) -> bool:
+    """True when the only failed Build step is the TestFlight upload.
+
+    Archive, if that step is present, must have succeeded. Compile, test, and
+    signing failures therefore do not match.
+    """
+
+    failed = _failed_steps(job)
+    if len(failed) != 1 or failed[0].get("name") != UPLOAD_STEP_NAME:
+        return False
+    steps = job.get("steps")
+    if not isinstance(steps, list):
+        return False
+    archives = [
+        step
+        for step in steps
+        if isinstance(step, Mapping) and step.get("name") == ARCHIVE_STEP_NAME
+    ]
+    if archives and (
+        len(archives) != 1 or archives[0].get("conclusion") != "success"
+    ):
+        return False
+    return True
+
+
+def _log_matches(patterns: Sequence[re.Pattern[str]], text: str) -> bool:
+    if not text:
+        return False
+    return any(pattern.search(text) for pattern in patterns)
+
+
+def is_transient_network_log(text: str) -> bool:
+    return _log_matches(TRANSIENT_NETWORK_PATTERNS, text)
+
+
+def is_duplicate_build_log(text: str) -> bool:
+    return _log_matches(DUPLICATE_BUILD_PATTERNS, text)
+
+
+def decode_job_logs(raw: object) -> str:
+    """Turn a job-log API body (text or zip, possibly with a BOM) into text."""
+
+    if raw is None:
+        return ""
+    if isinstance(raw, str):
+        data = raw.encode("utf-8")
+    elif isinstance(raw, bytes):
+        data = raw
+    else:
+        return ""
+    if data.startswith(b"\xef\xbb\xbf"):
+        data = data[3:]
+    if data.startswith(b"PK"):
+        try:
+            with zipfile.ZipFile(io.BytesIO(data)) as archive:
+                parts = [
+                    archive.read(name).decode("utf-8", errors="replace")
+                    for name in archive.namelist()
+                ]
+            return "\n".join(parts)
+        except zipfile.BadZipFile:
+            pass
+    text = data.decode("utf-8", errors="replace")
+    if text.startswith("\ufeff"):
+        text = text[1:]
+    return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+
+def _job_log(snapshot: Snapshot, job: Mapping[str, object]) -> str:
+    job_id = job.get("id")
+    if job_id is None:
+        return ""
+    log = snapshot.logs_by_job_id.get(str(job_id), "")
+    return log if isinstance(log, str) else ""
+
+
 def _jobs_attempt(snapshot: Snapshot) -> Optional[int]:
     """Highest ``run_attempt`` recorded on the jobs, if the API sent one.
 
@@ -156,6 +300,40 @@ def build_has_started(snapshot: Snapshot) -> bool:
     return not _runner_missing(job)
 
 
+def _decide_capacity(
+    snapshot: Snapshot, job: Mapping[str, object], attempt: Optional[int]
+) -> Decision:
+    if not _steps_empty(job):
+        return Decision(False, 0, "build_has_steps", attempt)
+    if not _runner_missing(job):
+        return Decision(False, 0, "build_has_runner", attempt)
+
+    job_id = job.get("id")
+    annotations = snapshot.annotations_by_job_id.get(str(job_id), ())
+    if not _annotation_matches(annotations):
+        return Decision(False, 0, "annotation_missing", attempt)
+    if attempt not in WAIT_SECONDS:
+        return Decision(False, 0, "attempt_limit", attempt)
+    return Decision(True, WAIT_SECONDS[attempt], "capacity_cancel", attempt)
+
+
+def _decide_upload_network(
+    snapshot: Snapshot, job: Mapping[str, object], attempt: Optional[int]
+) -> Decision:
+    if not is_failed_testflight_upload(job):
+        return Decision(False, 0, "build_conclusion", attempt)
+    log = _job_log(snapshot, job)
+    if not log.strip():
+        return Decision(False, 0, "upload_log_missing", attempt)
+    if is_duplicate_build_log(log):
+        return Decision(False, 0, "duplicate_build", attempt)
+    if not is_transient_network_log(log):
+        return Decision(False, 0, "upload_not_transient", attempt)
+    if attempt not in WAIT_SECONDS:
+        return Decision(False, 0, "attempt_limit", attempt)
+    return Decision(True, WAIT_SECONDS[attempt], "upload_network", attempt)
+
+
 def decide(snapshot: Snapshot, expected_attempt: Optional[int] = None) -> Decision:
     """Return whether this snapshot should be rerun, and how long to wait."""
 
@@ -172,20 +350,12 @@ def decide(snapshot: Snapshot, expected_attempt: Optional[int] = None) -> Decisi
     if len(builds) != 1:
         return Decision(False, 0, "build_job_missing", attempt)
     job = builds[0]
-    if job.get("conclusion") != "cancelled":
-        return Decision(False, 0, "build_conclusion", attempt)
-    if not _steps_empty(job):
-        return Decision(False, 0, "build_has_steps", attempt)
-    if not _runner_missing(job):
-        return Decision(False, 0, "build_has_runner", attempt)
-
-    job_id = job.get("id")
-    annotations = snapshot.annotations_by_job_id.get(str(job_id), ())
-    if not _annotation_matches(annotations):
-        return Decision(False, 0, "annotation_missing", attempt)
-    if attempt not in WAIT_SECONDS:
-        return Decision(False, 0, "attempt_limit", attempt)
-    return Decision(True, WAIT_SECONDS[attempt], "capacity_cancel", attempt)
+    conclusion = job.get("conclusion")
+    if conclusion == "cancelled":
+        return _decide_capacity(snapshot, job, attempt)
+    if conclusion == "failure":
+        return _decide_upload_network(snapshot, job, attempt)
+    return Decision(False, 0, "build_conclusion", attempt)
 
 
 def _log(message: str) -> None:
@@ -205,11 +375,14 @@ def _format_decision(run_id: int, decision: Decision) -> str:
 
 
 class RetryLoop:
-    """Sleep, rerun, and repeat while the capacity-cancel signature holds.
+    """Sleep, rerun, and repeat while a retryable signature holds.
 
-    One workflow_run invocation performs every remaining retry. A later
-    workflow_run for the same run id no-ops when ``run_attempt`` has moved
-    on, which is what the concurrency group serializes.
+    One workflow_run invocation performs every remaining retry it can see
+    before the next attempt starts work. A later workflow_run for the same
+    run id no-ops when ``run_attempt`` has moved on, which is what the
+    concurrency group serializes. After an upload-network rerun, the Build
+    job starts quickly, so this loop exits and a later completion event
+    handles a repeated transient failure.
     """
 
     def __init__(
@@ -253,7 +426,7 @@ class RetryLoop:
             if not decision.retry or decision.wait_seconds <= 0:
                 _log(f"run {run_id}: conditions changed; not rerunning")
                 return 0
-            self._rerun(run_id)
+            self._rerun(run_id, failed_only=(decision.reason == "upload_network"))
             decision = self._wait_for_next_attempt(run_id, previous=expected)
             _log(_format_decision(run_id, decision))
             if decision.retry and (decision.run_attempt or 0) <= expected:
@@ -275,13 +448,14 @@ class RetryLoop:
             if remaining > 0:
                 _log(f"still waiting, {remaining}s left before retry")
 
-    def _rerun(self, run_id: int) -> None:
+    def _rerun(self, run_id: int, failed_only: bool = False) -> None:
         try:
-            self.client.rerun(run_id)
+            self.client.rerun(run_id, failed_only=failed_only)
         except AlreadyRunning:
             _log(f"run {run_id}: rerun was rejected because the run is already in progress")
             return
-        _log(f"run {run_id}: rerun requested")
+        kind = "failed jobs only" if failed_only else "full workflow"
+        _log(f"run {run_id}: rerun requested ({kind})")
 
     def _wait_for_next_attempt(self, run_id: int, previous: int) -> Decision:
         started = self.clock.monotonic()
@@ -315,7 +489,22 @@ def _validate_repo(repo: str) -> str:
     return repo
 
 
-def _default_gh(args: Sequence[str]) -> str:
+def _classify_gh_failure(detail: str, returncode: int) -> GitHubError:
+    lowered = detail.lower()
+    if "409" in detail or "already running" in lowered or "currently running" in lowered:
+        return AlreadyRunning(detail or "workflow run is already running")
+    if "403" in detail or "resource not accessible" in lowered:
+        return GitHubError(
+            "GITHUB_TOKEN could not access this Actions API "
+            "(actions: write is required to read job logs and rerun runs; "
+            "checks: read is required for annotations). "
+            "Not using another repo secret. "
+            + detail
+        )
+    return GitHubError(detail or f"gh exited {returncode}")
+
+
+def _run_gh(args: Sequence[str], text: bool, timeout: int) -> object:
     if shutil.which("gh") is None:
         raise GitHubError("gh is not installed; it is required to call the GitHub API")
     try:
@@ -323,53 +512,75 @@ def _default_gh(args: Sequence[str]) -> str:
             list(args),
             check=False,
             capture_output=True,
-            text=True,
-            timeout=60,
+            text=text,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as exc:
         raise GitHubError(f"gh timed out: {' '.join(args[:4])}") from exc
     if proc.returncode != 0:
-        detail = ((proc.stderr or "") + (proc.stdout or "")).strip()
-        lowered = detail.lower()
-        if "409" in detail or "already running" in lowered or "currently running" in lowered:
-            raise AlreadyRunning(detail or "workflow run is already running")
-        if "403" in detail or "resource not accessible" in lowered:
-            raise GitHubError(
-                "GITHUB_TOKEN could not access this Actions API "
-                "(actions: write and checks: read are required). "
-                "Not using another repo secret. "
-                + detail
-            )
-        raise GitHubError(detail or f"gh exited {proc.returncode}")
+        if text:
+            detail = ((proc.stderr or "") + (proc.stdout or "")).strip()
+        else:
+            err = proc.stderr or b""
+            out = proc.stdout or b""
+            detail = (err + out).decode("utf-8", errors="replace").strip()
+        raise _classify_gh_failure(detail, proc.returncode)
     return proc.stdout
 
 
-class GhClient:
-    """Read jobs and annotations, and rerun a run, through the GitHub CLI."""
+def _default_gh(args: Sequence[str]) -> str:
+    stdout = _run_gh(args, text=True, timeout=60)
+    return stdout if isinstance(stdout, str) else ""
 
-    def __init__(self, repo: str, run_command: Optional[RunCommand] = None) -> None:
+
+def _default_gh_raw(args: Sequence[str]) -> bytes:
+    stdout = _run_gh(args, text=False, timeout=120)
+    return stdout if isinstance(stdout, bytes) else b""
+
+
+class GhClient:
+    """Read jobs, annotations, and job logs, and rerun a run, through gh."""
+
+    def __init__(
+        self,
+        repo: str,
+        run_command: Optional[RunCommand] = None,
+        run_command_raw: Optional[RawCommand] = None,
+    ) -> None:
         self.repo = _validate_repo(repo)
         self.run_command = run_command or _default_gh
+        self.run_command_raw = run_command_raw
 
     def snapshot(self, run_id: int) -> Snapshot:
         run = self._get_json(f"repos/{self.repo}/actions/runs/{run_id}")
         jobs = self._jobs(run_id)
         annotations: Dict[str, List[Mapping[str, object]]] = {}
+        logs: Dict[str, str] = {}
         builds = _build_jobs(jobs)
         if len(builds) == 1:
             check_run_url = builds[0].get("check_run_url")
             job_id = builds[0].get("id")
             if isinstance(check_run_url, str) and check_run_url:
                 annotations[str(job_id)] = self._annotations(check_run_url)
+            if job_id is not None and is_failed_testflight_upload(builds[0]):
+                logs[str(job_id)] = self._job_logs(job_id)
         if not isinstance(run, dict):
             raise GitHubError("workflow run response was not an object")
-        return Snapshot(run=run, jobs=jobs, annotations_by_job_id=annotations)
-
-    def rerun(self, run_id: int) -> None:
-        # `gh run rerun` keeps the run id and increments run_attempt.
-        self.run_command(
-            ["gh", "run", "rerun", str(run_id), "--repo", self.repo]
+        return Snapshot(
+            run=run,
+            jobs=jobs,
+            annotations_by_job_id=annotations,
+            logs_by_job_id=logs,
         )
+
+    def rerun(self, run_id: int, failed_only: bool = False) -> None:
+        # `gh run rerun` keeps the run id and increments run_attempt.
+        # `--failed` reruns only jobs that failed, which is what a TestFlight
+        # upload retry needs so sync and certificate jobs are not repeated.
+        command = ["gh", "run", "rerun", str(run_id), "--repo", self.repo]
+        if failed_only:
+            command.append("--failed")
+        self.run_command(command)
 
     def _jobs(self, run_id: int) -> List[Mapping[str, object]]:
         jobs: List[Mapping[str, object]] = []
@@ -403,6 +614,21 @@ class GhClient:
             if len(batch) < 100:
                 break
         return annotations
+
+    def _job_logs(self, job_id: object) -> str:
+        args = [
+            "gh",
+            "api",
+            "--method",
+            "GET",
+            "--allow-escape-sequences",
+            "-H",
+            "Accept: application/vnd.github+json",
+            f"repos/{self.repo}/actions/jobs/{job_id}/logs",
+        ]
+        if self.run_command_raw is not None:
+            return decode_job_logs(self.run_command_raw(args))
+        return decode_job_logs(self.run_command(args))
 
     def _get_json(self, path: str) -> object:
         raw = self.run_command(
@@ -455,6 +681,7 @@ def fetch_public_snapshot(repo: str, run_id: int) -> Snapshot:
         if not isinstance(anns, list):
             raise GitHubError("annotations response was not a list")
         annotations[str(builds[0].get("id"))] = anns
+    # Job logs are not fetched without credentials.
     return Snapshot(run=run, jobs=jobs, annotations_by_job_id=annotations)
 
 
@@ -497,7 +724,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return 0
         if event_attempt is None:
             raise GitHubError("event attempt is required")
-        client = GhClient(repo)
+        client = GhClient(repo, run_command_raw=_default_gh_raw)
         return RetryLoop(client).run(run_id, event_attempt)
     except (GitHubError, KeyError, json.JSONDecodeError) as exc:
         _log(f"retry-build error: {exc}")

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fixture and orchestration tests for the Build Trio runner-capacity retry."""
+"""Fixture and orchestration tests for the Build Trio retry workflow."""
 
 from __future__ import annotations
 
@@ -17,6 +17,9 @@ from retry_build import (
     RetryLoop,
     Snapshot,
     decide,
+    decode_job_logs,
+    is_duplicate_build_log,
+    is_transient_network_log,
 )
 
 
@@ -68,6 +71,28 @@ def snapshot_for(attempt: int, mode: str) -> Snapshot:
             "steps": [],
         }
         annotations = {}
+    elif mode == "upload_network":
+        job = {
+            "id": 11,
+            "name": "Build",
+            "conclusion": "failure",
+            "runner_id": 5,
+            "runner_name": "GitHub Actions 5",
+            "steps": [
+                {"name": "Fastlane Build & Archive", "status": "completed", "conclusion": "success"},
+                {"name": "Fastlane upload to TestFlight", "status": "completed", "conclusion": "failure"},
+            ],
+        }
+        annotations = {}
+        logs = {
+            "11": (
+                "The Internet connection appears to be offline. (-1009)\n"
+                "No network route\n"
+                "[!] Error uploading ipa file:\n"
+            )
+        }
+        job["run_attempt"] = attempt
+        return Snapshot(run=run, jobs=[job], annotations_by_job_id=annotations, logs_by_job_id=logs)
     else:
         raise AssertionError(mode)
     job["run_attempt"] = attempt
@@ -95,15 +120,17 @@ class FakeGitHub:
         self.attempt = 1
         self.mode = "capacity"
         self.reruns: List[int] = []
+        self.rerun_failed_only: List[bool] = []
         self.fail_rerun = False
 
     def snapshot(self, run_id: int) -> Snapshot:
         return snapshot_for(self.attempt, self.mode)
 
-    def rerun(self, run_id: int) -> None:
+    def rerun(self, run_id: int, failed_only: bool = False) -> None:
         if self.fail_rerun:
             raise AlreadyRunning("already running")
         self.reruns.append(self.attempt)
+        self.rerun_failed_only.append(failed_only)
         self.attempt += 1
 
 
@@ -124,6 +151,7 @@ class DecisionFixtureTests(unittest.TestCase):
                     run=case["run"],
                     jobs=case["jobs"],
                     annotations_by_job_id=case.get("annotations") or {},
+                    logs_by_job_id=case.get("logs") or {},
                 )
                 if "expected_attempt" in case:
                     expected: Optional[int] = case["expected_attempt"]
@@ -153,6 +181,7 @@ class OrchestratorTests(unittest.TestCase):
         code = self._loop(github, clock).run(run_id=99, event_attempt=1)
         self.assertEqual(code, 0)
         self.assertEqual(github.reruns, [1, 2, 3, 4])
+        self.assertEqual(github.rerun_failed_only, [False, False, False, False])
         self.assertEqual(github.attempt, 5)
         backoffs = [seconds for seconds in clock.slept if seconds >= 600]
         self.assertEqual(backoffs, [600, 1200, 2400, 3600])
@@ -163,8 +192,8 @@ class OrchestratorTests(unittest.TestCase):
 
         original = github.rerun
 
-        def rerun(run_id: int) -> None:
-            original(run_id)
+        def rerun(run_id: int, failed_only: bool = False) -> None:
+            original(run_id, failed_only=failed_only)
             if github.attempt >= 2:
                 github.mode = "acquired"
 
@@ -200,8 +229,9 @@ class OrchestratorTests(unittest.TestCase):
     def test_rerun_that_never_starts_is_an_error(self) -> None:
         github = FakeGitHub()
 
-        def rerun(run_id: int) -> None:
+        def rerun(run_id: int, failed_only: bool = False) -> None:
             github.reruns.append(github.attempt)
+            github.rerun_failed_only.append(failed_only)
 
         github.rerun = rerun  # type: ignore[method-assign]
         clock = ManualClock()
@@ -239,8 +269,9 @@ class OrchestratorTests(unittest.TestCase):
         github = FakeGitHub()
         clock = ManualClock()
 
-        def rerun(run_id: int) -> None:
+        def rerun(run_id: int, failed_only: bool = False) -> None:
             github.reruns.append(github.attempt)
+            github.rerun_failed_only.append(failed_only)
             github.attempt += 1
             github.mode = "acquired"
             raise AlreadyRunning("already running")
@@ -249,6 +280,96 @@ class OrchestratorTests(unittest.TestCase):
         code = self._loop(github, clock).run(run_id=99, event_attempt=1)
         self.assertEqual(code, 0)
         self.assertEqual(github.reruns, [1])
+
+
+
+
+    def test_upload_network_reruns_failed_jobs_only_then_stops_when_build_starts(self) -> None:
+        github = FakeGitHub()
+        github.mode = "upload_network"
+        clock = ManualClock()
+
+        original = github.rerun
+
+        def rerun(run_id: int, failed_only: bool = False) -> None:
+            original(run_id, failed_only=failed_only)
+            github.mode = "acquired"
+
+        github.rerun = rerun  # type: ignore[method-assign]
+        code = self._loop(github, clock).run(run_id=99, event_attempt=1)
+        self.assertEqual(code, 0)
+        self.assertEqual(github.reruns, [1])
+        self.assertEqual(github.rerun_failed_only, [True])
+        self.assertEqual([seconds for seconds in clock.slept if seconds >= 600], [600])
+
+    def test_shared_attempt_cap_uses_run_attempt_for_upload_backoff(self) -> None:
+        # Attempts 1 and 2 already happened (any cause). A later completion
+        # event sees an upload-network failure on attempt 3 and uses the
+        # shared 40-minute wait, then `gh run rerun --failed`.
+        github = FakeGitHub()
+        github.attempt = 3
+        github.mode = "upload_network"
+        clock = ManualClock()
+        original = github.rerun
+
+        def rerun(run_id: int, failed_only: bool = False) -> None:
+            original(run_id, failed_only=failed_only)
+            github.mode = "acquired"
+
+        github.rerun = rerun  # type: ignore[method-assign]
+        code = self._loop(github, clock).run(run_id=99, event_attempt=3)
+        self.assertEqual(code, 0)
+        self.assertEqual(github.reruns, [3])
+        self.assertEqual(github.rerun_failed_only, [True])
+        backoffs = [seconds for seconds in clock.slept if seconds >= 600]
+        self.assertEqual(backoffs, [2400])
+
+
+class LogPatternTests(unittest.TestCase):
+    def test_real_upload_failure_log_is_transient_and_not_duplicate(self) -> None:
+        path = Path(__file__).with_name("testdata") / "upload_network_log.txt"
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(is_transient_network_log(text))
+        self.assertFalse(is_duplicate_build_log(text))
+        for marker in (
+            "The Internet connection appears to be offline",
+            "(-1009)",
+            "No network route",
+            "NSURLErrorDomain Code=-1009",
+            "Error uploading ipa file",
+        ):
+            self.assertIn(marker, text)
+
+    def test_timeout_and_connection_lost_patterns(self) -> None:
+        self.assertTrue(
+            is_transient_network_log(
+                'Error Domain=NSURLErrorDomain Code=-1001 "The request timed out."'
+            )
+        )
+        self.assertTrue(
+            is_transient_network_log(
+                'Error Domain=NSURLErrorDomain Code=-1005 "The network connection was lost."'
+            )
+        )
+        self.assertFalse(is_transient_network_log("Process completed with exit code 65"))
+        self.assertFalse(is_transient_network_log("waited 1009 seconds"))
+        self.assertTrue(is_duplicate_build_log("Redundant Binary Upload. already uploaded a build"))
+        self.assertFalse(is_duplicate_build_log("The Internet connection appears to be offline. (-1009)"))
+
+    def test_decode_job_logs_strips_bom_and_ansi_and_reads_zip(self) -> None:
+        self.assertEqual(decode_job_logs("\ufeffhello"), "hello")
+        self.assertEqual(decode_job_logs(b"\xef\xbb\xbfhello"), "hello")
+        ansi = "line \x1b[31mred\x1b[0m end"
+        self.assertEqual(decode_job_logs(ansi), "line red end")
+        import io, zipfile
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("0_upload.txt", "The Internet connection appears to be offline. (-1009)")
+        self.assertIn(
+            "The Internet connection appears to be offline",
+            decode_job_logs(buf.getvalue()),
+        )
+
 
 
 class GhClientTests(unittest.TestCase):
@@ -308,6 +429,73 @@ class GhClientTests(unittest.TestCase):
         with self.assertRaises(GitHubError) as caught:
             client.rerun(55)
         self.assertNotIsInstance(caught.exception, AlreadyRunning)
+
+
+    def test_upload_network_rerun_uses_failed_flag_and_fetches_logs(self) -> None:
+        calls: List[List[str]] = []
+        log_text = (
+            "The Internet connection appears to be offline. (-1009)\n"
+            "No network route\n"
+            "[!] Error uploading ipa file:\n"
+        )
+
+        def run_command(args) -> str:
+            calls.append(list(args))
+            path = args[-1]
+            if args[:3] == ["gh", "run", "rerun"]:
+                return ""
+            if path.endswith("/actions/runs/77"):
+                return json.dumps(
+                    {"status": "completed", "conclusion": "failure", "run_attempt": 1}
+                )
+            if "/jobs?" in path:
+                return json.dumps(
+                    {
+                        "total_count": 1,
+                        "jobs": [
+                            {
+                                "id": 11,
+                                "name": "Build",
+                                "conclusion": "failure",
+                                "runner_id": 5,
+                                "runner_name": "GitHub Actions 5",
+                                "steps": [
+                                    {
+                                        "name": "Fastlane Build & Archive",
+                                        "status": "completed",
+                                        "conclusion": "success",
+                                    },
+                                    {
+                                        "name": "Fastlane upload to TestFlight",
+                                        "status": "completed",
+                                        "conclusion": "failure",
+                                    },
+                                ],
+                                "check_run_url": "https://api.github.com/repos/example/Trio/check-runs/11",
+                            }
+                        ],
+                    }
+                )
+            if "/annotations?" in path:
+                return json.dumps([])
+            if path.endswith("/jobs/11/logs"):
+                return log_text
+            raise AssertionError(args)
+
+        client = GhClient("example/Trio", run_command=run_command)
+        decision = decide(client.snapshot(77), expected_attempt=1)
+        self.assertEqual(decision, Decision(True, 600, "upload_network", 1))
+        client.rerun(77, failed_only=True)
+        self.assertEqual(
+            calls[-1],
+            ["gh", "run", "rerun", "77", "--repo", "example/Trio", "--failed"],
+        )
+        self.assertTrue(
+            any(args[-1].endswith("/jobs/11/logs") and "--allow-escape-sequences" in args for args in calls)
+        )
+        joined = " ".join(" ".join(args) for args in calls)
+        self.assertNotIn("GH_PAT", joined)
+        self.assertNotIn("token", joined.lower())
 
     def test_default_gh_classifies_409(self) -> None:
         def fake_run(*args, **kwargs):

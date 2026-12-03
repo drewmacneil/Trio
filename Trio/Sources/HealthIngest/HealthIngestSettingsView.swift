@@ -905,13 +905,13 @@ struct HealthIngestDiagnosticsScreen: View {
                     ForEach(status.openReadErrors) { event in
                         HealthIngestReadErrorRow(
                             event: event,
-                            chunk: status.chunkSpan(for: event.recordType)
+                            currentChunk: status.chunkSpan(for: event.recordType)
                         )
                     }
                     if !status.resolvedReadErrors.isEmpty {
                         DisclosureGroup {
                             ForEach(status.resolvedReadErrors) { event in
-                                HealthIngestReadErrorRow(event: event, chunk: nil)
+                                HealthIngestReadErrorRow(event: event, currentChunk: nil)
                             }
                         } label: {
                             Text(verbatim: "\(status.resolvedReadErrors.count) resolved")
@@ -1261,19 +1261,20 @@ extension View {
 
 struct HealthIngestReadErrorRow: View {
     var event: HealthIngestReadErrorEvent
-    /// Current chunk for an open error. Nil hides the span, which resolved rows do.
-    var chunk: TimeInterval?
+    /// The type's span now. An open row shows it beside the span stored on the event.
+    var currentChunk: TimeInterval?
 
     var body: some View {
+        let lines = HealthIngestReadErrorRowCopy.lines(event: event, currentSpan: currentChunk)
         VStack(alignment: .leading, spacing: 4) {
             HStack(alignment: .firstTextBaseline) {
-                Text(HealthIngestType.displayName(event.recordType))
+                Text(lines.title)
                 Spacer()
-                Text(verbatim: HealthIngestReadErrorCopy.codeText(event.code))
+                Text(verbatim: lines.code)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
             }
-            Text(HealthIngestReadErrorCopy.label(kind: event.kind, recordType: event.recordType))
+            Text(lines.reason)
                 .font(.subheadline)
             Text(HealthIngestReadErrorCopy.when(event.at))
                 .font(.footnote)
@@ -1281,8 +1282,13 @@ struct HealthIngestReadErrorRow: View {
             Text(HealthIngestReadErrorCopy.range(start: event.chunkStart, end: event.chunkEnd))
                 .font(.footnote)
                 .foregroundStyle(.secondary)
-            if let chunk {
-                Text("Current chunk \(HealthIngestReadErrorCopy.spanText(chunk))")
+            if let recorded = lines.recordedChunk {
+                Text(verbatim: recorded)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+            if let current = lines.currentChunk {
+                Text(verbatim: current)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }

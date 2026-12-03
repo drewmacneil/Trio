@@ -420,6 +420,13 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
         NotificationResponseAction(rawValue: actionIdentifier)?.duration ?? quickSnooze
     }
 
+    /// The reminder id stored on the notification when it was scheduled.
+    /// A Boolean-only payload has no id and must not be applied.
+    static func mealEatingNowReminderID(in userInfo: [AnyHashable: Any]) -> UUID? {
+        guard let rawID = userInfo[WatchMessageKeys.mealReminderID] as? String else { return nil }
+        return UUID(uuidString: rawID)
+    }
+
     func handleNotificationResponse(_ response: UNNotificationResponse) {
         let userInfo = response.notification.request.content.userInfo
         guard
@@ -430,10 +437,14 @@ final class BaseTrioAlertManager: TrioAlertManager, Injectable {
 
         // Eating now records the time and acknowledges. It does not start the global snooze
         // that a tap, a swipe, or a snooze action on this reminder still starts.
+        // The id is the reminder that was on the notification. A missing id, or a
+        // newer reminder that has replaced it, must not stamp the current one.
         if identifier == .mealTimeReminderEat,
            response.actionIdentifier == MealTimeReminderNotification.eatingNow
         {
-            HealthIngestMealReminder.noteEatingNow(at: Date())
+            if let reminderID = Self.mealEatingNowReminderID(in: userInfo) {
+                HealthIngestMealReminder.noteEatingNow(at: Date(), reminderID: reminderID)
+            }
             handleAcknowledgement(identifier: identifier)
             userNotificationScheduler.unschedule(identifier: identifier)
             return

@@ -806,7 +806,7 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
             }
 
             if message[WatchMessageKeys.mealReminderEatingNow] as? Bool == true {
-                HealthIngestMealReminder.noteEatingNow(at: Date())
+                HealthIngestMealReminder.noteWatchEatingNow(message)
                 return
             }
 
@@ -941,7 +941,7 @@ final class BaseWatchManager: NSObject, WCSessionDelegate, Injectable, WatchMana
         }
 
         if userInfo[WatchMessageKeys.mealReminderEatingNow] as? Bool == true {
-            HealthIngestMealReminder.noteEatingNow(at: Date())
+            HealthIngestMealReminder.noteWatchEatingNow(userInfo)
         }
 
         if let snoozeMinutes = userInfo[WatchMessageKeys.snoozeDuration] as? Int {

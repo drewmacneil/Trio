@@ -54,21 +54,22 @@ final class WatchNotificationHandler: NSObject, UNUserNotificationCenterDelegate
         defer { completionHandler() }
 
         if response.actionIdentifier == MealTimeReminderNotification.eatingNow {
-            sendEatingNow()
+            let userInfo = response.notification.request.content.userInfo
+            if let rawID = userInfo[WatchMessageKeys.mealReminderID] as? String,
+               let id = UUID(uuidString: rawID)
+            {
+                sendEatingNow(WatchMealReminderAction(reminderID: id, actionTime: Date()))
+            }
             return
         }
         guard let action = NotificationResponseAction(rawValue: response.actionIdentifier) else { return }
         sendSnoozeRequest(minutes: action.minutes)
     }
 
-    /// Sends snooze request to iPhone via WatchConnectivity.
-    /// WCSession.transferUserInfo is thread-safe and can be called from any thread.
-    /// Relies on the watch app's WCSession owner (e.g., WatchState) to handle
-    /// session activation and delegate management.
-    /// A duration of 0 ends the active snooze.
-    func sendEatingNow() {
+    /// Preserve the original reminder and tap time on both delivery paths.
+    private func sendEatingNow(_ action: WatchMealReminderAction) {
         guard WCSession.isSupported() else { return }
-        let payload: [String: Any] = [WatchMessageKeys.mealReminderEatingNow: true]
+        let payload = action.payload
         let session = WCSession.default
         if session.isReachable, session.activationState == .activated {
             session.sendMessage(payload, replyHandler: nil) { _ in

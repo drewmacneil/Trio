@@ -150,6 +150,12 @@ enum HealthIngestMealReminder {
         storeLocked(state)
     }
 
+    /// Older Boolean-only messages cannot be safely matched to a reminder.
+    static func noteWatchEatingNow(_ payload: [String: Any]) {
+        guard let action = WatchMealReminderAction(payload: payload) else { return }
+        noteEatingNow(at: action.actionTime, reminderID: action.reminderID)
+    }
+
     /// Records the timestamp only. Does not snooze and does not change a dose.
     static func noteEatingNow(at: Date, reminderID: UUID? = nil) {
         lock.lock()

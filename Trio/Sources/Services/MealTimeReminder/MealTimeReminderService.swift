@@ -107,7 +107,7 @@ protocol MealTimeReminderService: AnyObject {
             }
         #endif
 
-        issueEatAlert(leadTime: leadTime, carbs: carbs, bolusAmount: bolusAmount)
+        issueEatAlert(leadTime: leadTime, carbs: carbs, bolusAmount: bolusAmount, reminderID: reminderID)
         await setPendingReminder(PendingMealTimeReminder(
             fireDate: fireDate,
             carbs: carbs,
@@ -276,7 +276,7 @@ protocol MealTimeReminderService: AnyObject {
     /// Routes the reminder through Trio's alert pipeline: an in-app banner while the app is
     /// open, a time-sensitive notification otherwise. Cancellation goes through
     /// `retractAlert`, which also resets the throttler so an immediate re-issue isn't dropped.
-    private func issueEatAlert(leadTime: TimeInterval, carbs: Decimal, bolusAmount: Decimal) {
+    private func issueEatAlert(leadTime: TimeInterval, carbs: Decimal, bolusAmount: Decimal, reminderID: UUID?) {
         let content = Alert.Content(
             title: String(localized: "Meal-Time Reminder"),
             body: Self.reminderBody(carbs: carbs, bolusAmount: bolusAmount),
@@ -288,7 +288,8 @@ protocol MealTimeReminderService: AnyObject {
             backgroundContent: content,
             trigger: .delayed(interval: max(leadTime, 1)),
             interruptionLevel: .timeSensitive,
-            sound: .sound(name: "chime.caf")
+            sound: .sound(name: "chime.caf"),
+            metadata: reminderID.map { [WatchMessageKeys.mealReminderID: Alert.MetadataValue($0.uuidString)] }
         )
         trioAlertManager.issueAlert(alert)
     }

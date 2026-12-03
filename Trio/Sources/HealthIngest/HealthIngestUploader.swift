@@ -623,6 +623,18 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         }
     }
 
+    @MainActor func clearReadErrors() {
+        Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            guard let queue = try? self.prepare(), let disk = self.disk else { return }
+            disk.saveReadErrorLog(HealthIngestReadErrorLog())
+            let depth = await queue.depth()
+            let priorityDepth = await queue.priorityDepth()
+            let backfillDepth = await queue.backfillDepth()
+            self.publishSnapshot(depth: depth, priorityDepth: priorityDepth, backfillDepth: backfillDepth)
+        }
+    }
+
     /// Clears HealthKit backfill cursors and rejected receipts, drops queued
     /// HealthKit records from an older mapping, and starts a fresh backfill.
     @MainActor func resetBackfill(days: Int) {
@@ -1881,6 +1893,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     private func makeSnapshot(depth: Int, priorityDepth: Int, backfillDepth: Int = 0) -> HealthIngestStatus {
         let prefs = currentPreferences()
         let log = disk?.loadRejectLog() ?? HealthIngestRejectLog()
+        let readLog = disk?.loadReadErrorLog() ?? HealthIngestReadErrorLog()
         let running = lockedBackfillRunning()
         let frontier = lockedHistoricalResume()
         return HealthIngestStatus(
@@ -1898,7 +1911,9 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             rejectGroups: log.groups(),
             backfill: running ? backfillProgress(preferences: prefs) : nil,
             rewrite: frontier.map { rewriteProgress(frontier: $0) },
-            typeReadErrors: health?.readErrors(preferences: prefs) ?? []
+            typeReadErrors: health?.readErrors(preferences: prefs) ?? [],
+            readErrorEvents: readLog.events,
+            backfillChunkSeconds: health?.chunkSpans(preferences: prefs) ?? [:]
         )
     }
 

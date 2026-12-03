@@ -52,7 +52,8 @@ struct HealthIngestSettingsView: View {
                 let days = uploader.status.backfillRunning ? (uploader.status.backfill?.days ?? backfillDays) : backfillDays
                 uploader.resetBackfill(days: days)
             },
-            clearRejections: { uploader.clearRejections() }
+            clearRejections: { uploader.clearRejections() },
+            clearReadErrors: { uploader.clearReadErrors() }
         )
         .onChange(of: uploader.backfillDayChoice) { _, newValue in
             if !uploader.status.backfillRunning {
@@ -222,6 +223,7 @@ struct HealthIngestSettingsForm: View {
     var rememberBackfillDays: (Int) -> Void
     var resetBackfill: () -> Void
     var clearRejections: () -> Void
+    var clearReadErrors: () -> Void = {}
 
     private let backfillChoices = HealthIngestBackfillProgress.dayChoices
 
@@ -273,10 +275,7 @@ struct HealthIngestSettingsForm: View {
     }
 
     private var diagnosticsValue: String {
-        if status.rejectedCount > 0 {
-            return "\(status.rejectedCount.formatted()) rejected"
-        }
-        return status.queueDepth == 0 ? "Nothing waiting" : "\(status.queueDepth.formatted()) waiting"
+        status.diagnosticsSummary
     }
 
     private var hero: some View {
@@ -387,7 +386,8 @@ struct HealthIngestSettingsForm: View {
         HealthIngestDiagnosticsScreen(
             status: status,
             reset: { confirmReset = true },
-            clear: clearRejections
+            clear: clearRejections,
+            clearReadErrors: clearReadErrors
         )
     }
 
@@ -825,6 +825,7 @@ struct HealthIngestDiagnosticsScreen: View {
     var status: HealthIngestStatus
     var reset: () -> Void
     var clear: () -> Void
+    var clearReadErrors: () -> Void = {}
     @State private var widened = false
 
     var body: some View {
@@ -899,19 +900,28 @@ struct HealthIngestDiagnosticsScreen: View {
                 }
             }
 
-            if !status.typeReadErrors.isEmpty {
+            if !status.readErrorEvents.isEmpty {
                 Section {
-                    ForEach(status.typeReadErrors) { error in
-                        LabeledContent(HealthIngestType.displayName(error.recordType)) {
-                            Text("\(error.code)")
-                                .monospacedDigit()
-                                .foregroundStyle(.secondary)
+                    ForEach(status.openReadErrors) { event in
+                        HealthIngestReadErrorRow(
+                            event: event,
+                            chunk: status.chunkSpan(for: event.recordType)
+                        )
+                    }
+                    if !status.resolvedReadErrors.isEmpty {
+                        DisclosureGroup {
+                            ForEach(status.resolvedReadErrors) { event in
+                                HealthIngestReadErrorRow(event: event, chunk: nil)
+                            }
+                        } label: {
+                            Text(verbatim: "\(status.resolvedReadErrors.count) resolved")
                         }
                     }
+                    Button("Clear", role: .destructive, action: clearReadErrors)
                 } header: {
                     Text("Read errors")
                 } footer: {
-                    Text("The code stays until that type's next read succeeds. Other types keep moving.")
+                    Text("The phone keeps the last 200 read errors. Clear removes them here. Other types keep moving.")
                 }
             }
 
@@ -1246,6 +1256,37 @@ extension View {
             .alignmentGuide(.listRowSeparatorTrailing) { dimensions in
                 dimensions[.trailing] + 16
             }
+    }
+}
+
+struct HealthIngestReadErrorRow: View {
+    var event: HealthIngestReadErrorEvent
+    /// Current chunk for an open error. Nil hides the span, which resolved rows do.
+    var chunk: TimeInterval?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(alignment: .firstTextBaseline) {
+                Text(HealthIngestType.displayName(event.recordType))
+                Spacer()
+                Text(verbatim: HealthIngestReadErrorCopy.codeText(event.code))
+                    .monospacedDigit()
+                    .foregroundStyle(.secondary)
+            }
+            Text(HealthIngestReadErrorCopy.label(kind: event.kind, recordType: event.recordType))
+                .font(.subheadline)
+            Text(HealthIngestReadErrorCopy.when(event.at))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            Text(HealthIngestReadErrorCopy.range(start: event.chunkStart, end: event.chunkEnd))
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            if let chunk {
+                Text("Current chunk \(HealthIngestReadErrorCopy.spanText(chunk))")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 

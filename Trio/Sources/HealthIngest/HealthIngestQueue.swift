@@ -181,6 +181,87 @@ struct HealthIngestRejectLog: Codable, Equatable {
     }
 }
 
+/// Why a HealthKit read failed. Display copy switches on this and never on a stored sentence.
+enum HealthIngestReadErrorKind: String, Codable, Equatable {
+    case timedOut
+    case databaseInaccessible
+    case other
+
+    static func classify(_ code: Int) -> Self {
+        switch code {
+        case HealthIngestBackfillErrorCode.timedOut:
+            return .timedOut
+        case HealthIngestProtectedData.databaseInaccessibleCode:
+            return .databaseInaccessible
+        default:
+            return .other
+        }
+    }
+}
+
+struct HealthIngestReadErrorEvent: Codable, Equatable, Identifiable {
+    var id: UUID
+    var recordType: String
+    var code: Int
+    var kind: HealthIngestReadErrorKind
+    var at: Date
+    var resolvedAt: Date?
+    var chunkStart: Date
+    var chunkEnd: Date?
+    var timeoutSeconds: TimeInterval
+}
+
+/// On-disk HealthKit read failures, beside the reject log. Newest last. The cap counts
+/// open and resolved rows together.
+struct HealthIngestReadErrorLog: Codable, Equatable {
+    static let capacity = 200
+
+    var events: [HealthIngestReadErrorEvent] = []
+
+    var openEvents: [HealthIngestReadErrorEvent] {
+        events.filter { $0.resolvedAt == nil }.sorted { $0.at > $1.at }
+    }
+
+    var resolvedEvents: [HealthIngestReadErrorEvent] {
+        events.filter { $0.resolvedAt != nil }.sorted {
+            ($0.resolvedAt ?? $0.at) > ($1.resolvedAt ?? $1.at)
+        }
+    }
+
+    mutating func record(
+        recordType: String,
+        code: Int,
+        at: Date,
+        chunkStart: Date,
+        chunkEnd: Date?,
+        timeoutSeconds: TimeInterval,
+        id: UUID = UUID()
+    ) {
+        events.append(
+            HealthIngestReadErrorEvent(
+                id: id,
+                recordType: recordType,
+                code: code,
+                kind: HealthIngestReadErrorKind.classify(code),
+                at: at,
+                resolvedAt: nil,
+                chunkStart: chunkStart,
+                chunkEnd: chunkEnd,
+                timeoutSeconds: timeoutSeconds
+            )
+        )
+        if events.count > Self.capacity {
+            events.removeFirst(events.count - Self.capacity)
+        }
+    }
+
+    mutating func resolve(recordType: String, at: Date) {
+        for index in events.indices where events[index].recordType == recordType && events[index].resolvedAt == nil {
+            events[index].resolvedAt = at
+        }
+    }
+}
+
 struct HealthIngestPersistedStatus: Codable, Equatable {
     var lastSuccess: Date?
     var lastError: String?
@@ -360,6 +441,14 @@ final class HealthIngestDisk {
 
     func saveRejectLog(_ log: HealthIngestRejectLog) {
         save(log, name: "reject-log.json")
+    }
+
+    func loadReadErrorLog() -> HealthIngestReadErrorLog {
+        load(HealthIngestReadErrorLog.self, name: "read-error-log.json") ?? HealthIngestReadErrorLog()
+    }
+
+    func saveReadErrorLog(_ log: HealthIngestReadErrorLog) {
+        save(log, name: "read-error-log.json")
     }
 
     func loadTimeZone() -> String? {

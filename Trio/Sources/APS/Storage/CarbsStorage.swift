@@ -408,15 +408,16 @@ final class BaseCarbsStorage: CarbsStorage, Injectable {
             }
 
             // Deleted through the context instead of an NSBatchDeleteRequest, which would commit on its own.
+            let removed: [CarbEntryStored]
             if let fpuID = storedEntry.fpuID {
                 let familyRequest: NSFetchRequest<CarbEntryStored> = CarbEntryStored.fetchRequest()
                 familyRequest.predicate = NSPredicate(format: "fpuID == %@", fpuID as CVarArg)
-                for entryToDelete in try context.fetch(familyRequest) {
-                    context.delete(entryToDelete)
-                }
+                removed = try context.fetch(familyRequest)
             } else {
-                context.delete(storedEntry)
+                removed = [storedEntry]
             }
+            let previousTargets = removed.compactMap(HealthIngestDiabetesAdapter.carbTarget)
+            for entryToDelete in removed { context.delete(entryToDelete) }
 
             let previousID = storedEntry.id
             self.insertCarbEntry(entry, into: context, areFetchedFromRemote: false)
@@ -426,7 +427,12 @@ final class BaseCarbsStorage: CarbsStorage, Injectable {
                 self.insertCarbEquivalent(carbEquivalent, into: context)
             }
 
+            let replacementTargets = Set(
+                context.insertedObjects.compactMap { ($0 as? CarbEntryStored).flatMap(HealthIngestDiabetesAdapter.carbTarget) }
+            )
             try context.save()
+            // Same-ID edits are upserts, not deletions. Only retired identities get tombstones.
+            HealthIngestDeletionOutbox.note(previousTargets.filter { !replacementTargets.contains($0) })
         }
 
         updateSubject.send(())
@@ -577,14 +583,21 @@ final class BaseCarbsStorage: CarbsStorage, Injectable {
                     // fetch request for all carb entries with the same id
                     let fetchRequest: NSFetchRequest<NSFetchRequestResult> = CarbEntryStored.fetchRequest()
                     fetchRequest.predicate = NSPredicate(format: "fpuID == %@", fpuID as CVarArg)
+                    // Telemetry lookup failures must not stop or change the existing batch delete.
+                    let candidates = (try? context.fetch(fetchRequest))?.compactMap { row -> (NSManagedObjectID, HealthIngestDeletionOutbox.Target)? in
+                        guard let carb = row as? CarbEntryStored, let target = HealthIngestDiabetesAdapter.carbTarget(carb) else { return nil }
+                        return (carb.objectID, target)
+                    }
 
                     // NSBatchDeleteRequest
                     let deleteRequest = NSBatchDeleteRequest(fetchRequest: fetchRequest)
-                    deleteRequest.resultType = .resultTypeCount
+                    deleteRequest.resultType = .resultTypeObjectIDs
 
                     // execute the batch delete request
                     let result = try context.execute(deleteRequest) as? NSBatchDeleteResult
-                    debug(.storage, "Deleted \(result?.result ?? 0) carb entries with FPU ID \(fpuID)")
+                    let deletedIDs = Set((result?.result as? [NSManagedObjectID]) ?? [])
+                    HealthIngestDeletionOutbox.note(candidates?.compactMap { deletedIDs.contains($0.0) ? $0.1 : nil } ?? [])
+                    debug(.storage, "Deleted \(deletedIDs.count) carb entries with FPU ID \(fpuID)")
 
                     // Notifiy subscribers of the batch delete
                     self.updateSubject.send(())
@@ -592,10 +605,12 @@ final class BaseCarbsStorage: CarbsStorage, Injectable {
                 // entry has no fpuID
                 // => it's a carb-only entry. use its ID to for deletion
                 else {
+                    let ingestTarget = HealthIngestDiabetesAdapter.carbTarget(carbEntry)
                     context.delete(carbEntry)
 
                     guard context.hasChanges else { return }
                     try context.save()
+                    if let ingestTarget { HealthIngestDeletionOutbox.note([ingestTarget]) }
 
                     debug(.storage, "Deleted carb entry")
                 }

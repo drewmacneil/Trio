@@ -331,6 +331,108 @@ enum HealthIngestDiabetesSchedule {
     }
 }
 
+/// An explicit, committed Trio deletion (or replacement of a different ingest ID).
+/// A storage window, retention sweep, or failed fetch is never evidence of deletion.
+enum HealthIngestDeletionOutbox {
+    struct Target: Hashable {
+        let type: String
+        let id: String
+
+        var tombstoneID: String { "deletion:\(type):\(id)" }
+    }
+
+    private static let lock = NSLock()
+    private static let filename = "explicit-deletions.json"
+
+    static func note(_ targets: [Target], at: Date = Date()) {
+        guard !targets.isEmpty else { return }
+        do {
+            let disk = try HealthIngestDisk.makeDefault()
+            try record(targets, in: disk.directory, at: at)
+        } catch {
+            warning(.healthKit, "Health Ingest could not save an explicit deletion", error: error)
+        }
+    }
+
+    static func record(_ targets: [Target], in directory: URL, at: Date) throws {
+        guard !targets.isEmpty else { return }
+        try lock.withLock {
+            var pending = try load(in: directory)
+            var known = Set(pending.map(\.id))
+            for target in targets where known.insert(target.tombstoneID).inserted {
+                pending.append(
+                    HealthIngestRecord(
+                        type: HealthIngestType.deletion,
+                        id: target.tombstoneID,
+                        start: at,
+                        end: nil,
+                        tz: HealthIngestTime.zoneIdentifier,
+                        payload: .object([
+                            "targetType": .string(target.type),
+                            "targetId": .string(target.id),
+                            "detectedAt": .string(HealthIngestTime.string(from: at)),
+                            "reason": .string("removed")
+                        ])
+                    )
+                )
+            }
+            try save(pending, in: directory)
+        }
+    }
+
+    static func pending(in directory: URL) throws -> [HealthIngestRecord] {
+        try lock.withLock { try load(in: directory) }
+    }
+
+    static func target(of tombstone: HealthIngestRecord) -> Target? {
+        guard tombstone.type == HealthIngestType.deletion,
+              case let .object(fields) = tombstone.payload,
+              case let .string(type)? = fields["targetType"],
+              case let .string(id)? = fields["targetId"]
+        else { return nil }
+        return Target(type: type, id: id)
+    }
+
+    static func excludingTargets(of tombstones: [HealthIngestRecord], from records: [HealthIngestRecord]) -> [HealthIngestRecord] {
+        guard !tombstones.isEmpty else { return records }
+        let targets = Set(tombstones.compactMap(target(of:)))
+        return records.filter { !targets.contains(Target(type: $0.type, id: $0.id)) }
+    }
+
+    static func acknowledge(batch: [HealthIngestRecord], acks: [HealthIngestAck], in directory: URL) throws {
+        // Match only tombstones actually sent in this request, not acknowledgements for the target row.
+        let statuses = Dictionary(
+            acks.filter { $0.type == HealthIngestType.deletion }.map { ($0.id, $0.status) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        let confirmed = Dictionary(
+            batch.filter { $0.type == HealthIngestType.deletion && (statuses[$0.id] == .accepted || statuses[$0.id] == .duplicate) }
+                .map { ($0.id, $0.payload) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        guard !confirmed.isEmpty else { return }
+        try lock.withLock {
+            let pending = try load(in: directory)
+            let remaining = pending.filter { confirmed[$0.id] != $0.payload }
+            if remaining.count != pending.count { try save(remaining, in: directory) }
+        }
+    }
+
+    private static func load(in directory: URL) throws -> [HealthIngestRecord] {
+        let path = directory.appendingPathComponent(filename)
+        do {
+            return try HealthIngestWire.makeDecoder().decode([HealthIngestRecord].self, from: Data(contentsOf: path))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return []
+        }
+    }
+
+    private static func save(_ pending: [HealthIngestRecord], in directory: URL) throws {
+        let data = try HealthIngestWire.makeEncoder().encode(pending)
+        try data.write(to: directory.appendingPathComponent(filename), options: .atomic)
+    }
+}
+
 /// Uploads Trio and HealthKit data to a private ingest server. The loop never waits on this.
 /// Work runs on a utility task, batches, and backs off. The queue is on disk.
 final class HealthIngestUploader: ObservableObject, Injectable {
@@ -357,6 +459,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     /// True after this process has issued a HealthKit read during the open backfill.
     /// The History phase stays on the server line until then, when uploads are failing.
     private var healthKitReadOnLastPass = false
+    private var healthKitRetryRequested = false
     /// Set once `noteNetworkPath` wakes the loop because a path became satisfied.
     private(set) var networkWakeCount = 0
     private let horizonMigrationLock = NSLock()
@@ -563,6 +666,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
 
     @MainActor func backfill(days: Int) {
         guard currentPreferences().enabled else { return }
+        requestHealthKitRetry()
         let bounded = HealthIngestHorizon.clamp(days)
         if HealthIngestHorizon.requestsYear(bounded) {
             if disk != nil, health != nil {
@@ -905,7 +1009,10 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         // HealthKit reads fail while the phone is locked. Retry as soon as the data is readable
         // instead of waiting out the idle delay.
         Foundation.NotificationCenter.default.publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
-            .sink { [weak self] _ in self?.poke() }
+            .sink { [weak self] _ in
+                self?.requestHealthKitRetry()
+                self?.poke()
+            }
             .store(in: &lifecycle)
         Task { @MainActor [weak self] in
             self?.setActive(UIApplication.shared.applicationState == .active)
@@ -922,6 +1029,18 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         stateLock.lock()
         defer { stateLock.unlock() }
         return appActive ? .foreground : .background
+    }
+
+    private func requestHealthKitRetry() {
+        stateLock.withLock { healthKitRetryRequested = true }
+    }
+
+    private func takeHealthKitRetryRequest() -> Bool {
+        stateLock.withLock {
+            let requested = healthKitRetryRequested
+            healthKitRetryRequested = false
+            return requested
+        }
     }
 
     /// Starts the upload loop on a utility thread. Must not be called on the
@@ -1021,6 +1140,9 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     private func run() async {
         if let queue {
             await queue.reconcileRejectedCount()
+            // Older versions queued retention-derived deletions. The only deletions
+            // eligible now are replayed from the explicit, acknowledgement-backed outbox.
+            await queue.dropTypes([HealthIngestType.deletion])
         }
         await applyMappingUpgradeIfNeeded()
         while !Task.isCancelled {
@@ -1160,7 +1282,9 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         guard let queue = try? prepare(), let disk, let health else { return }
         let prefs = currentPreferences()
         guard let origin = HealthIngestOrigin.parse(prefs.baseURL), let token = settingsStore.token() else { return }
+        if takeHealthKitRetryRequest() { health.retryHealthKitReadsNow() }
 
+        let deletionFailure = await prepareExplicitDeletions(queue: queue, disk: disk)
         // Drain the existing queue first. A hung HealthKit incremental or backfill
         // used to run before any send, so lastSuccess and queue depth could freeze
         // after the first 4-batch flush.
@@ -1180,12 +1304,13 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         var oversized = 0
         var errors: [HealthIngestFailure] = []
 
-        func enqueuePage(_ records: [HealthIngestRecord], fromBackfill: Bool = false) async {
-            let added = await queue.enqueue(records, fromBackfill: fromBackfill)
+        func enqueuePage(_ records: [HealthIngestRecord], fromBackfill: Bool = false) async -> Bool {
+            let added = await queue.enqueuePage(records, fromBackfill: fromBackfill)
             oversized += added.oversized
             if added.queued > 0 {
                 debug(.healthKit, "Health Ingest queued \(added.queued) records")
             }
+            return added.succeeded
         }
 
         let mark = FlushMark(sentAny: sentAny, failed: failed)
@@ -1195,7 +1320,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             // glucose rows can pick up the current trend rate.
             let liveEvents = liveCGMRecords()
             if !liveEvents.isEmpty {
-                await enqueuePage(liveEvents)
+                _ = await enqueuePage(liveEvents)
             }
             let now = Date()
             let throttled = budget.minDiabetesInterval > 0
@@ -1232,7 +1357,6 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                                 batch.append(contentsOf: HealthIngestLoopCapture.drainStats())
                                 batch.append(contentsOf: HealthIngestLoopCapture.drainProfiles())
                             }
-                            batch.append(contentsOf: deletions(live: diabetes.liveIDs, disk: disk))
                             batch.append(contentsOf: HealthIngestTherapy.drain(preferences: prefs))
                         }
                         return (batch, batchErrors)
@@ -1240,8 +1364,10 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                     onHealthKitBackfill: { since in
                         health.beginBackfill(since: since, preferences: prefs)
                     },
-                    enqueue: { records in
-                        await enqueuePage(records)
+                    enqueueDurably: { records in
+                        guard let pending = try? HealthIngestDeletionOutbox.pending(in: disk.directory) else { return false }
+                        let eligible = HealthIngestDeletionOutbox.excludingTargets(of: pending, from: records)
+                        return await enqueuePage(eligible)
                     },
                     beforeStoredHistory: { _ in
                         let outcome = await self.drainPriorityBeforeSlowRead(
@@ -1250,7 +1376,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                             token: token,
                             deviceID: prefs.normalizedDeviceID,
                             enqueue: { records in
-                                await enqueuePage(records)
+                                _ = await enqueuePage(records)
                             }
                         )
                         mark.sentAny = mark.sentAny || outcome.sentAny
@@ -1272,7 +1398,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                     token: token,
                     deviceID: prefs.normalizedDeviceID,
                     enqueue: { records in
-                        await enqueuePage(records)
+                        _ = await enqueuePage(records)
                     }
                 )
                 sentAny = sentAny || flush.sentAny
@@ -1302,7 +1428,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                         preferences: prefs,
                         pageLimit: budget.hkPageLimit,
                         maxPages: budget.backfillPages,
-                        sink: { records in
+                        durableSink: { records in
                             await enqueuePage(records, fromBackfill: true)
                         }
                     )
@@ -1315,7 +1441,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                         preferences: prefs,
                         pageLimit: budget.hkPageLimit,
                         maxPagesPerKind: budget.incrementalPages,
-                        sink: { records in
+                        durableSink: { records in
                             await enqueuePage(records)
                         }
                     )
@@ -1334,15 +1460,14 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             failed = failed || flush.failed
         }
         applyHealthReadResult(attempted: attemptedHealthRead, failures: healthReadMessages)
-        let readProblem = errors.first { $0.kind != .paused }
+        let readProblem = errors.first { $0.kind != .paused } ?? deletionFailure
         if let readProblem {
             setFailure(readProblem)
-            if !failed { consecutiveFailures += 1 }
         }
         if sentAny {
             setLastSuccess(Date())
         }
-        if !failed, readProblem == nil {
+        if !failed {
             consecutiveFailures = 0
         }
         if oversized > 0 {
@@ -1430,7 +1555,18 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             let acks = try HealthIngestWire.parseAcks(data)
             noteUpload(.succeeded(at: Date()))
             noteAcceptedRows(HealthIngestAck.acceptedRowCount(acks))
-            if let reject = await queue.resolve(batch: batch, acks: acks, transportFailed: false) {
+            var durableAcks = acks
+            if let disk {
+                do {
+                    try HealthIngestDeletionOutbox.acknowledge(batch: batch, acks: acks, in: disk.directory)
+                } catch {
+                    // Keep the queued tombstone retryable if retiring the outbox entry
+                    // failed. An accepted receipt would otherwise suppress a retry.
+                    durableAcks.removeAll { $0.type == HealthIngestType.deletion && $0.status != .rejected }
+                    warning(.healthKit, "Health Ingest could not retire an acknowledged deletion", error: error)
+                }
+            }
+            if let reject = await queue.resolve(batch: batch, acks: durableAcks, transportFailed: false) {
                 let message = "A record was rejected: \(String(reject.prefix(180)))"
                 setFailure(HealthIngestFailure(kind: .recordRejected, message: message))
                 warning(.healthKit, "Health Ingest \(message)")
@@ -1474,30 +1610,65 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         enqueue: ([HealthIngestRecord]) async -> Void,
         beforeStoredHistory: ((HealthIngestDiabetesSchedule.Read) async -> Bool)? = nil
     ) async -> [HealthIngestFailure] {
+        await runScheduledDiabetesPass(
+            now: now,
+            chunk: chunk,
+            read: read,
+            onHealthKitBackfill: onHealthKitBackfill,
+            enqueueDurably: { records in
+                await enqueue(records)
+                return true
+            },
+            beforeStoredHistory: beforeStoredHistory
+        )
+    }
+
+    func runScheduledDiabetesPass(
+        now: Date,
+        chunk: TimeInterval,
+        read: (HealthIngestDiabetesSchedule.Read) async -> (records: [HealthIngestRecord], errors: [HealthIngestFailure]),
+        onHealthKitBackfill: (Date) -> Void,
+        enqueueDurably: ([HealthIngestRecord]) async -> Bool,
+        beforeStoredHistory: ((HealthIngestDiabetesSchedule.Read) async -> Bool)? = nil
+    ) async -> [HealthIngestFailure] {
         let plan = takeDiabetesPlan(now: now, chunk: chunk)
         var errors: [HealthIngestFailure] = []
         var completed = true
-        var didReadHealthKitBackfill = false
+        var startedHealthKitBackfill = false
+        let requestedBackfill = plan.healthKitBackfillSince ?? plan.reads.first { $0.role == .healthKitBackfill }?.since
         for (index, spec) in plan.reads.enumerated() {
+            if Task.isCancelled {
+                completed = false
+                break
+            }
             if spec.role != .live, let beforeStoredHistory, await beforeStoredHistory(spec) {
                 completed = false
                 break
             }
             let batch = await read(spec)
             errors.append(contentsOf: batch.errors)
+            // Partial reads can still deliver the rows that were fetched, but neither a
+            // partial read nor a failed durable write proves this cursor is covered.
+            if !Task.isCancelled, !(await enqueueDurably(batch.records)) {
+                errors.append(HealthIngestFailure(kind: .queueOpen, message: "Could not save Trio records to the on-device queue."))
+            }
+            guard !Task.isCancelled, errors.isEmpty else {
+                completed = false
+                break
+            }
             if spec.role == .healthKitBackfill {
-                didReadHealthKitBackfill = true
+                startedHealthKitBackfill = true
                 onHealthKitBackfill(spec.since)
             }
-            await enqueue(batch.records)
             if index == 0, spec.role != .healthKitBackfill, let since = plan.healthKitBackfillSince {
+                startedHealthKitBackfill = true
                 onHealthKitBackfill(since)
             }
         }
         if completed {
             commitDiabetesPlan(plan)
-        } else if !didReadHealthKitBackfill, let spec = plan.reads.first(where: { $0.role == .healthKitBackfill }) {
-            restoreBackfillRequest(spec.since)
+        } else if !startedHealthKitBackfill, let requestedBackfill {
+            restoreBackfillRequest(requestedBackfill)
         }
         return errors
     }
@@ -1536,9 +1707,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
     /// Core Data window was not read.
     private func restoreBackfillRequest(_ since: Date) {
         stateLock.lock()
-        if backfillSince == nil {
-            backfillSince = since
-        }
+        backfillSince = min(backfillSince ?? since, since)
         stateLock.unlock()
     }
 
@@ -1979,33 +2148,17 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         ]
     }
 
-    private func deletions(live: [String: Set<String>], disk: HealthIngestDisk) -> [HealthIngestRecord] {
-        var uploaded = disk.loadUploadedIDs()
-        var records: [HealthIngestRecord] = []
-        let now = Date()
-        for (type, current) in live {
-            let known = Set(uploaded[type] ?? [])
-            for id in known.subtracting(current).sorted() {
-                records.append(
-                    HealthIngestRecord(
-                        type: HealthIngestType.deletion,
-                        id: "deletion:\(type):\(id)",
-                        start: now,
-                        end: nil,
-                        tz: HealthIngestTime.zoneIdentifier,
-                        payload: .object([
-                            "targetType": .string(type),
-                            "targetId": .string(id),
-                            "detectedAt": .string(HealthIngestTime.string(from: now)),
-                            "reason": .string("removed")
-                        ])
-                    )
-                )
+    func prepareExplicitDeletions(queue: HealthIngestQueue, disk: HealthIngestDisk) async -> HealthIngestFailure? {
+        do {
+            let pending = try HealthIngestDeletionOutbox.pending(in: disk.directory)
+            guard !pending.isEmpty else { return nil }
+            if await queue.discardSuperseded(by: pending), await queue.enqueue(pending) {
+                return nil
             }
-            uploaded[type] = Array(known.intersection(current))
+        } catch {
+            warning(.healthKit, "Health Ingest could not read explicit deletions", error: error)
         }
-        disk.saveUploadedIDs(uploaded)
-        return records
+        return HealthIngestFailure(kind: .queueOpen, message: "Could not stage explicit deletions in the on-device queue.")
     }
 
     /// Restarts the upload loop if it exited while the service was still enabled.

@@ -14,8 +14,6 @@ enum HealthIngestGlucose {
 struct HealthIngestReadResult {
     var records: [HealthIngestRecord] = []
     var errors: [HealthIngestFailure] = []
-    /// Record ids currently in storage, only for types that were scanned. An empty set means none remain.
-    var liveIDs: [String: Set<String>] = [:]
 }
 
 /// Reads Trio storage into ingest records. Upstream storage changes should break here and nowhere else.
@@ -36,30 +34,19 @@ struct HealthIngestDiabetesAdapter {
         let units = settings.settings.units.rawValue
 
         if preferences.isOn(.glucose) {
-            let source = settings.settings.cgmPluginIdentifier.isEmpty
-                ? settings.settings.cgm.rawValue
-                : settings.settings.cgmPluginIdentifier
+            let source = Self.glucoseSource(settings.settings)
             await collect(into: &result, label: "glucose") {
                 try await glucoseRecords(since: since, until: until, source: source)
-            }
-            if let ids = try? await liveGlucoseIDs(source: source) {
-                result.liveIDs[HealthIngestType.glucose] = ids
             }
         }
         if preferences.isOn(.insulin) || preferences.isOn(.pumpEvents) {
             await collect(into: &result, label: "pump history") {
                 try await pumpRecords(since: since, until: until, preferences: preferences)
             }
-            if let ids = try? await livePumpIDs(preferences: preferences) {
-                result.liveIDs.merge(ids) { _, new in new }
-            }
         }
         if preferences.isOn(.carbs) {
             await collect(into: &result, label: "carbs") {
                 try await carbRecords(since: since, until: until)
-            }
-            if let ids = try? await liveCarbIDs() {
-                result.liveIDs[HealthIngestType.carbs] = ids
             }
         }
         if preferences.isOn(.adjustments) {
@@ -123,64 +110,6 @@ struct HealthIngestDiabetesAdapter {
         request.fetchBatchSize = 256
         return try await context.perform {
             try context.fetch(request).compactMap { Self.mapGlucose($0, source: $0.isManual ? "manual" : source) }
-        }
-    }
-
-    private func liveGlucoseIDs(source: String) async throws -> Set<String> {
-        let context = CoreDataStack.shared.newTaskContext()
-        return try await context.perform {
-            let deleted = try context.fetch(DeletedGlucoseStored.fetchRequest())
-            let deletedDates = Set(deleted.map(\.date))
-            // Only two columns, as dictionaries: this runs on every pass and must not
-            // realize a managed object per stored reading (~26k over 90 days).
-            let request = NSFetchRequest<NSDictionary>(entityName: "GlucoseStored")
-            request.resultType = .dictionaryResultType
-            request.propertiesToFetch = ["date", "isManual"]
-            request.fetchBatchSize = 512
-            let rows = try context.fetch(request)
-            var ids = Set<String>()
-            for row in rows {
-                guard let start = row["date"] as? Date, !deletedDates.contains(start) else { continue }
-                let manual = (row["isManual"] as? Bool) ?? false
-                let rowSource = manual ? "manual" : source
-                ids.insert(HealthIngestIdentity.glucose(source: rowSource, start: start))
-            }
-            return ids
-        }
-    }
-
-    private func liveCarbIDs() async throws -> Set<String> {
-        let context = CoreDataStack.shared.newTaskContext()
-        return try await context.perform {
-            let request = CarbEntryStored.fetchRequest()
-            request.fetchBatchSize = 256
-            let rows = try context.fetch(request)
-            return Set(rows.compactMap { Self.mapCarb($0)?.id })
-        }
-    }
-
-    private func livePumpIDs(preferences: HealthIngestPreferences) async throws -> [String: Set<String>] {
-        let context = CoreDataStack.shared.newTaskContext()
-        let includeInsulin = preferences.isOn(.insulin)
-        let includeEvents = preferences.isOn(.pumpEvents)
-        return try await context.perform {
-            let request = PumpEventStored.fetchRequest()
-            request.fetchBatchSize = 256
-            let rows = try context.fetch(request)
-            var ids: [String: Set<String>] = [:]
-            for row in rows {
-                guard let record = Self.mapPump(row, includeInsulin: includeInsulin, includeEvents: includeEvents) else { continue }
-                ids[record.type, default: []].insert(record.id)
-            }
-            if includeInsulin {
-                ids[HealthIngestType.bolus] = ids[HealthIngestType.bolus] ?? []
-                ids[HealthIngestType.smb] = ids[HealthIngestType.smb] ?? []
-                ids[HealthIngestType.tempBasal] = ids[HealthIngestType.tempBasal] ?? []
-            }
-            if includeEvents {
-                ids[HealthIngestType.pumpEvent] = ids[HealthIngestType.pumpEvent] ?? []
-            }
-            return ids
         }
     }
 
@@ -405,6 +334,16 @@ struct HealthIngestDiabetesAdapter {
         )
     }
 
+    static func glucoseSource(_ settings: TrioSettings) -> String {
+        settings.cgmPluginIdentifier.isEmpty ? settings.cgm.rawValue : settings.cgmPluginIdentifier
+    }
+
+    static func glucoseTarget(_ row: GlucoseStored, settings: TrioSettings) -> HealthIngestDeletionOutbox.Target? {
+        guard let start = row.date else { return nil }
+        let source = row.isManual ? "manual" : glucoseSource(settings)
+        return .init(type: HealthIngestType.glucose, id: HealthIngestIdentity.glucose(source: source, start: start))
+    }
+
     /// `direction` stays so an older reader still sees the arrow. `trend` is the
     /// same Nightscout word. `trendRate` is mg/dL/min and is omitted outside the
     /// range the server accepts, so a wild rate cannot reject the glucose row.
@@ -443,7 +382,8 @@ struct HealthIngestDiabetesAdapter {
         includeEvents: Bool
     ) -> HealthIngestRecord? {
         guard let start = event.timestamp else { return nil }
-        let sourceID = event.id ?? event.syncIdentifier ?? "pump-\(Int(start.timeIntervalSince1970))-\(event.type ?? "")"
+        let target = pumpTarget(event, at: start)
+        let sourceID = target.id
         let type = event.type ?? ""
         if type == PumpEventStored.EventType.bolus.rawValue {
             guard includeInsulin else { return nil }
@@ -463,6 +403,22 @@ struct HealthIngestDiabetesAdapter {
         }
         let payload = HealthIngestJSON.object(fields)
         return record(type: HealthIngestType.pumpEvent, id: sourceID, start: start, end: nil, payload: payload)
+    }
+
+    static func pumpTarget(_ event: PumpEventStored) -> HealthIngestDeletionOutbox.Target? {
+        event.timestamp.map { pumpTarget(event, at: $0) }
+    }
+
+    private static func pumpTarget(_ event: PumpEventStored, at start: Date) -> HealthIngestDeletionOutbox.Target {
+        let type: String
+        switch event.type {
+        case PumpEventStored.EventType.bolus.rawValue:
+            type = event.bolus?.isSMB == true ? HealthIngestType.smb : HealthIngestType.bolus
+        case PumpEventStored.EventType.tempBasal.rawValue: type = HealthIngestType.tempBasal
+        default: type = HealthIngestType.pumpEvent
+        }
+        let id = event.id ?? event.syncIdentifier ?? "pump-\(Int(start.timeIntervalSince1970))-\(event.type ?? "")"
+        return .init(type: type, id: id)
     }
 
     /// SMB with no phone, watch, or remote link is `automatic`. Other unlinked boluses omit the field.
@@ -549,7 +505,7 @@ struct HealthIngestDiabetesAdapter {
     /// whose note was not kept.
     static func mapCarb(_ row: CarbEntryStored) -> HealthIngestRecord? {
         guard let start = row.date else { return nil }
-        let sourceID = row.id?.uuidString ?? "carb-\(Int(start.timeIntervalSince1970))-\(row.carbs)"
+        let sourceID = carbTarget(row, at: start).id
         let fat: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.fat)
         let protein: HealthIngestJSON? = HealthIngestPayload.finiteNumber(row.protein)
         let note: HealthIngestJSON? = row.note.flatMap { note in note.isEmpty ? nil : .string(note) }
@@ -566,6 +522,15 @@ struct HealthIngestDiabetesAdapter {
             "editedAt": times?.editedAt.map { .string(HealthIngestTime.string(from: $0)) }
         ])
         return record(type: HealthIngestType.carbs, id: sourceID, start: start, end: nil, payload: payload)
+    }
+
+    static func carbTarget(_ row: CarbEntryStored) -> HealthIngestDeletionOutbox.Target? {
+        row.date.map { carbTarget(row, at: $0) }
+    }
+
+    private static func carbTarget(_ row: CarbEntryStored, at start: Date) -> HealthIngestDeletionOutbox.Target {
+        let id = row.id?.uuidString ?? "carb-\(Int(start.timeIntervalSince1970))-\(row.carbs)"
+        return .init(type: HealthIngestType.carbs, id: id)
     }
 
     private static func mapOverrideRun(_ run: OverrideRunStored, units: String) -> HealthIngestRecord? {
@@ -723,9 +688,9 @@ struct HealthIngestDiabetesAdapter {
     /// or profileISF. Those come from the capture note or `loop-fields.json`.
     /// The field file and the note ring are decoded once for the whole batch.
     static func loopRecords(from rows: [OrefDetermination]) -> [HealthIngestRecord] {
-        let cache = HealthIngestLoopCapture.beginRead()
-        defer { HealthIngestLoopCapture.endRead() }
-        return rows.compactMap { mapLoop($0, cache: cache) }
+        HealthIngestLoopCapture.withRead { cache in
+            rows.compactMap { mapLoop($0, cache: cache) }
+        }
     }
 
     static func loopRecord(from row: OrefDetermination) -> HealthIngestRecord? {

@@ -203,6 +203,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
             // Mutable rows are the pump's assertions (LoopKit contract): a
             // complete pending report supersedes any it no longer contains.
             var purgedUploadedIds: [String] = []
+            var ingestTargets: [HealthIngestDeletionOutbox.Target] = []
             if replacePendingEvents {
                 let request = PumpEventStored.fetchRequest() as NSFetchRequest<PumpEventStored>
                 request.predicate = NSPredicate(format: "isMutable == YES")
@@ -214,6 +215,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
                     if orphan.isUploadedToNS, let id = orphan.id {
                         purgedUploadedIds.append(id)
                     }
+                    if let target = HealthIngestDiabetesAdapter.pumpTarget(orphan) { ingestTargets.append(target) }
                     context.delete(orphan)
                 }
             }
@@ -221,6 +223,7 @@ final class BasePumpHistoryStorage: PumpHistoryStorage, Injectable {
             do {
                 guard context.hasChanges else { return purgedUploadedIds }
                 try context.save()
+                HealthIngestDeletionOutbox.note(ingestTargets)
 
                 self.updateSubject.send(())
                 debug(.storage, "Stored pump events")

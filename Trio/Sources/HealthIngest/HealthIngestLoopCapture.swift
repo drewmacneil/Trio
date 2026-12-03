@@ -3,7 +3,7 @@ import Foundation
 
 /// Per-loop inputs captured beside `determineBasal` so a later upload can replay the cycle.
 enum HealthIngestLoopCapture {
-    struct Note: Codable {
+    struct Note: Codable, Sendable {
         var start: Date
         var timeZone: String
         var autosensRaw: Double?
@@ -98,13 +98,39 @@ enum HealthIngestLoopCapture {
         }
     }
 
-    struct Stat: Codable {
-        var start: Date
-        var end: Date
-        var result: String
-        var error: String?
-        var timeZone: String
+    struct Stat: Codable, Sendable {
+        let start: Date
+        let end: Date
+        let result: String
+        let error: String?
+        let timeZone: String
     }
+
+    struct Sources: Sendable {
+        let identity: HealthIngestActiveProfile.Identity?
+        let tddHistory: [HealthIngestJSON]
+    }
+
+    /// Only value types cross this boundary. In particular, capture the determination
+    /// before OpenAPS updates its timestamp, and capture the timezone before hopping queues.
+    private struct LoopValues: Sendable {
+        let determination: Determination
+        let profile: Profile
+        let autosens: Autosens?
+        let meal: ComputedCarbs?
+        let iob: IobResult?
+        let variables: TrioCustomOrefVariables
+        let start: Date
+        let zone: TimeZone
+    }
+
+    private enum Snapshot: Sendable {
+        case success(Note)
+        case stat(Stat)
+    }
+
+    private static let preparation = DispatchQueue(label: "HealthIngestLoopCapture.prepare", qos: .utility)
+    private static let writer = DispatchQueue(label: "HealthIngestLoopCapture.write", qos: .utility)
 
     static func recording(
         profile: Profile,
@@ -114,28 +140,59 @@ enum HealthIngestLoopCapture {
         variables: TrioCustomOrefVariables,
         at: Date,
         enabled: Bool,
+        sources: @escaping @Sendable (TimeZone) -> Sources = { loadSources(in: $0) },
         _ body: () throws -> Determination?
     ) throws -> Determination? {
+        guard enabled else { return try body() }
         do {
             let determination = try body()
-            if enabled {
-                if let determination {
-                    store(success: determination, profile: profile, autosens: autosens, meal: meal, iob: iob, variables: variables, at: at)
-                } else {
-                    storeStat(result: "skipped", error: "No determination", start: at, end: at)
+            if let determination {
+                let values = LoopValues(
+                    determination: determination,
+                    profile: profile,
+                    autosens: autosens,
+                    meal: meal,
+                    iob: iob.first,
+                    variables: variables,
+                    start: determination.deliverAt ?? at,
+                    zone: .current
+                )
+                // Read logging-only Core Data separately from dosing and from the file
+                // writer. A slow write or resend must not delay sampling the next loop.
+                preparation.async {
+                    enqueue(.success(note(from: values, sources: sources(values.zone))))
                 }
+            } else {
+                captureStat(result: "skipped", error: "No determination", start: at, end: at)
             }
             return determination
         } catch {
-            if enabled {
-                storeStat(result: "failed", error: error.localizedDescription, start: at, end: Date())
-            }
+            captureStat(result: "failed", error: error.localizedDescription, start: at, end: Date())
             throw error
         }
     }
 
+    private static func enqueue(_ snapshot: Snapshot) {
+        writer.async {
+            withStorage {
+                switch snapshot {
+                case let .success(note): store(note)
+                case let .stat(stat): storeStat(stat)
+                }
+            }
+        }
+    }
+
+    /// Called only from the upload/read side (or tests), never from OpenAPS.
+    private static func flushPending() {
+        preparation.sync {}
+        writer.sync {}
+    }
+
     static func lookup(start: Date) -> Note? {
-        notes().first { abs($0.start.timeIntervalSince(start)) < 2 }
+        withReadAccess {
+            notes().first { abs($0.start.timeIntervalSince(start)) < 2 }
+        }
     }
 
     /// One decode of the field file and the note ring, shared by every row in
@@ -161,8 +218,6 @@ enum HealthIngestLoopCapture {
         }
 
         func kept(matching start: Date) -> KeptFields? {
-            HealthIngestLoopCapture.keptLock.lock()
-            defer { HealthIngestLoopCapture.keptLock.unlock() }
             if let found = closest(start) { return found }
             guard let note = note(matching: start) else { return nil }
             let kept = KeptFields(note: note)
@@ -171,12 +226,6 @@ enum HealthIngestLoopCapture {
                 dirty = true
             }
             return kept
-        }
-
-        fileprivate func replace(_ kept: KeptFields) {
-            remove(near: kept.start)
-            insert(kept)
-            dirty = true
         }
 
         fileprivate func rows() -> [KeptFields] {
@@ -203,62 +252,44 @@ enum HealthIngestLoopCapture {
             buckets[Self.second(kept.start), default: []].append(kept)
         }
 
-        private func remove(near start: Date) {
-            let key = Self.second(start)
-            for probe in (key - 3) ... (key + 3) {
-                buckets[probe]?.removeAll { abs($0.start.timeIntervalSince(start)) < 2 }
-            }
-        }
-
         private static func second(_ date: Date) -> Int {
             Int(date.timeIntervalSince1970.rounded())
         }
     }
 
-    /// Loads the field file and the note ring once. `endRead` writes at most once.
-    static func beginRead() -> FieldCache {
-        isolation.lock()
-        defer { isolation.unlock() }
-        keptLock.lock()
-        defer { keptLock.unlock() }
-        fieldFileLoads += 1
-        noteRingLoads += 1
-        let rows = load("loop-fields.json") ?? [KeptFields]()
-        let cache = FieldCache(rows: rows, notes: notes())
-        openCache = cache
-        return cache
-    }
-
-    static func endRead() {
-        isolation.lock()
-        defer { isolation.unlock() }
-        keptLock.lock()
-        defer { keptLock.unlock() }
-        guard let cache = openCache else { return }
-        openCache = nil
-        guard cache.dirty else { return }
-        fieldFileWrites += 1
-        save(trimmed(cache.rows()), name: "loop-fields.json")
+    /// Merge backfilled rows before another reader or writer can change the file.
+    /// The caller stays on its own Core Data context queue while mapping its rows.
+    static func withRead<T>(_ body: (FieldCache) -> T) -> T {
+        withReadAccess {
+            fieldFileLoads += 1
+            noteRingLoads += 1
+            let rows = load("loop-fields.json") ?? [KeptFields]()
+            let cache = FieldCache(rows: rows, notes: notes())
+            let result = body(cache)
+            if cache.dirty {
+                fieldFileWrites += 1
+                save(trimmed(cache.rows()), name: "loop-fields.json")
+            }
+            return result
+        }
     }
 
     /// Test seam. Saves one note and the same field file `store` writes.
     static func storeNoteForTests(_ note: Note) {
-        saveNotes([note])
-        remember(KeptFields(note: note))
+        withReadAccess {
+            saveNotes([note])
+            remember(KeptFields(note: note))
+        }
     }
 
     /// Test seam. Replaces the note ring and does not touch the field file.
     static func replaceNotesForTests(_ notes: [Note]) {
-        saveNotes(notes)
+        withReadAccess { saveNotes(notes) }
     }
 
     /// Test seam. Replaces the field file in one write.
     static func replaceKeptForTests(_ rows: [KeptFields]) {
-        isolation.lock()
-        defer { isolation.unlock() }
-        keptLock.lock()
-        defer { keptLock.unlock() }
-        save(trimmed(rows), name: "loop-fields.json")
+        withReadAccess { save(trimmed(rows), name: "loop-fields.json") }
     }
 
     /// Holds the capture directory so another test cannot point it elsewhere
@@ -271,20 +302,24 @@ enum HealthIngestLoopCapture {
 
     /// Test seam. Drops the note ring and leaves the field file in place.
     static func dropNotesForTests() {
-        saveNotes([])
+        withReadAccess { saveNotes([]) }
     }
 
     static func resetLoadCountsForTests() {
-        keptLock.lock()
-        fieldFileLoads = 0
-        noteRingLoads = 0
-        fieldFileWrites = 0
-        keptLock.unlock()
+        withStorage {
+            fieldFileLoads = 0
+            noteRingLoads = 0
+            fieldFileWrites = 0
+        }
     }
 
-    static var fieldFileLoadsForTests: Int { fieldFileLoads }
-    static var noteRingLoadsForTests: Int { noteRingLoads }
-    static var fieldFileWritesForTests: Int { fieldFileWrites }
+    static var fieldFileLoadsForTests: Int { withStorage { fieldFileLoads } }
+    static var noteRingLoadsForTests: Int { withStorage { noteRingLoads } }
+    static var fieldFileWritesForTests: Int { withStorage { fieldFileWrites } }
+
+    static func enqueueWriterWorkForTests(_ work: @escaping @Sendable () -> Void) {
+        writer.async { withStorage(work) }
+    }
 
     /// How long a resend can still see the typed loop fields. Matches the
     /// Core Data rewind. Older stored determinations omit the keys.
@@ -304,36 +339,35 @@ enum HealthIngestLoopCapture {
         return kept
     }
 
-    private static let keptLock = NSLock()
+    private static let storageLock = NSLock()
     /// Recursive so a test can hold the capture directory across a batch while
     /// the batch itself locks it again. Another test's directory change waits.
     private static let isolation = NSRecursiveLock()
-    private static var openCache: FieldCache?
     private static var directoryOverride: URL?
     private static var fieldFileLoads = 0
     private static var noteRingLoads = 0
     private static var fieldFileWrites = 0
     private static var cutoff: Date { Date().addingTimeInterval(-Double(retentionDays) * 24 * 3600) }
 
-    static func useTestDirectory(_ url: URL?) {
+    private static func withStorage<T>(_ body: () -> T) -> T {
+        storageLock.lock()
+        defer { storageLock.unlock() }
+        return body()
+    }
+
+    private static func withReadAccess<T>(_ body: () -> T) -> T {
         isolation.lock()
         defer { isolation.unlock() }
-        keptLock.lock()
-        directoryOverride = url
-        openCache = nil
-        keptLock.unlock()
+        flushPending()
+        return withStorage(body)
+    }
+
+    static func useTestDirectory(_ url: URL?) {
+        withReadAccess { directoryOverride = url }
     }
 
     private static func remember(_ kept: KeptFields) {
         guard kept.start >= cutoff else { return }
-        isolation.lock()
-        defer { isolation.unlock() }
-        keptLock.lock()
-        defer { keptLock.unlock() }
-        if let cache = openCache {
-            cache.replace(kept)
-            return
-        }
         var rows = (load("loop-fields.json") ?? [KeptFields]()).filter {
             abs($0.start.timeIntervalSince(kept.start)) >= 2
         }
@@ -342,9 +376,11 @@ enum HealthIngestLoopCapture {
     }
 
     static func drainStats() -> [HealthIngestRecord] {
-        let pending = stats()
-        guard !pending.isEmpty else { return [] }
-        saveStats([])
+        let pending = withReadAccess {
+            let pending = stats()
+            if !pending.isEmpty { saveStats([]) }
+            return pending
+        }
         return pending.map { stat in
             HealthIngestRecord(
                 type: HealthIngestType.loopStat,
@@ -360,50 +396,41 @@ enum HealthIngestLoopCapture {
         }
     }
 
-    private static func store(
-        success determination: Determination,
-        profile: Profile,
-        autosens: Autosens?,
-        meal: ComputedCarbs?,
-        iob: [IobResult],
-        variables: TrioCustomOrefVariables,
-        at: Date
-    ) {
-        let upload = effectiveUpload(profile, identity: HealthIngestActiveProfile.current())
-        let payload = upload.payload
-        let profileID = upload.id
-        let zone = TimeZone.current.identifier
-        let current = iob.first
-        var notes = notes()
-        notes.append(
-            Note(
-                start: determination.deliverAt ?? at,
-                timeZone: zone,
-                autosensRaw: autosens.map { NSDecimalNumber(decimal: $0.ratio).doubleValue },
-                effectiveProfileId: profileID,
-                effectivePayload: payload,
-                dynamicIsf: dynamicIsf(variables),
-                iobBreakdown: current.map(breakdown),
-                meal: meal.map(mealPayload),
-                determination: extraDetermination(determination),
-                profileISF: profileISF(profile, at: determination.deliverAt ?? at),
-                maxSafeBasal: maxSafeBasal(profile),
-                iobLimitReached: determination.iobLimitReached,
-                activeProfileId: upload.activeProfileId,
-                activeProfileName: upload.activeProfileName
-            )
+    private static func note(from values: LoopValues, sources: Sources) -> Note {
+        let upload = effectiveUpload(values.profile, identity: sources.identity)
+        return Note(
+            start: values.start,
+            timeZone: values.zone.identifier,
+            autosensRaw: values.autosens.map { NSDecimalNumber(decimal: $0.ratio).doubleValue },
+            effectiveProfileId: upload.id,
+            effectivePayload: upload.payload,
+            dynamicIsf: dynamicIsf(values.variables, tddHistory: sources.tddHistory),
+            iobBreakdown: values.iob.map(breakdown),
+            meal: values.meal.map(mealPayload),
+            determination: extraDetermination(values.determination),
+            profileISF: profileISF(values.profile, at: values.start, in: values.zone),
+            maxSafeBasal: maxSafeBasal(values.profile),
+            iobLimitReached: values.determination.iobLimitReached,
+            activeProfileId: upload.activeProfileId,
+            activeProfileName: upload.activeProfileName
         )
+    }
+
+    private static func store(_ note: Note) {
+        var notes = notes()
+        notes.append(note)
         if notes.count > 40 { notes.removeFirst(notes.count - 40) }
         saveNotes(notes)
-        remember(KeptFields(note: notes[notes.count - 1]))
+        remember(KeptFields(note: note))
+        guard let profileID = note.effectiveProfileId, let payload = note.effectivePayload else { return }
         var records = pendingProfiles()
         records.append(
             HealthIngestRecord(
                 type: HealthIngestType.effectiveProfile,
                 id: profileID,
-                start: determination.deliverAt ?? at,
+                start: note.start,
                 end: nil,
-                tz: zone,
+                tz: note.timeZone,
                 payload: payload
             )
         )
@@ -414,28 +441,32 @@ enum HealthIngestLoopCapture {
     /// Puts effective profiles still held beside recent loop notes back on the
     /// pending list so a mapping bump can send them again. Notes stay in place.
     static func requeueStoredProfiles() {
-        var records = pendingProfiles()
-        var known = Set(records.map(\.id))
-        for note in notes() {
-            guard let payload = note.effectivePayload, let id = note.effectiveProfileId, known.insert(id).inserted else { continue }
-            records.append(
-                HealthIngestRecord(
-                    type: HealthIngestType.effectiveProfile,
-                    id: id,
-                    start: note.start,
-                    end: nil,
-                    tz: note.timeZone,
-                    payload: payload
+        withReadAccess {
+            var records = pendingProfiles()
+            var known = Set(records.map(\.id))
+            for note in notes() {
+                guard let payload = note.effectivePayload, let id = note.effectiveProfileId, known.insert(id).inserted else { continue }
+                records.append(
+                    HealthIngestRecord(
+                        type: HealthIngestType.effectiveProfile,
+                        id: id,
+                        start: note.start,
+                        end: nil,
+                        tz: note.timeZone,
+                        payload: payload
+                    )
                 )
-            )
+            }
+            saveProfiles(records)
         }
-        saveProfiles(records)
     }
 
     static func drainProfiles() -> [HealthIngestRecord] {
-        let records = pendingProfiles()
-        saveProfiles([])
-        return records
+        withReadAccess {
+            let records = pendingProfiles()
+            saveProfiles([])
+            return records
+        }
     }
 
     private static func extraDetermination(_ determination: Determination) -> [String: HealthIngestJSON] {
@@ -463,8 +494,13 @@ enum HealthIngestLoopCapture {
 
     /// Schedule ISF at `at`. Empty schedules stay nil. The single `sens` fallback is not used:
     /// that value can be a dynamic ISF, and this field is the profile schedule.
-    private static func profileISF(_ profile: Profile, at: Date) -> Double? {
-        guard let value = profile.isfProfile?.sensitivity(for: at) else { return nil }
+    private static func profileISF(_ profile: Profile, at: Date, in zone: TimeZone) -> Double? {
+        // Same wall-clock calculation as Date.minutesSinceMidnight, but without
+        // the algorithm's shared offset cache or a second read of TimeZone.current.
+        let local = at.timeIntervalSince1970 + Double(zone.secondsFromGMT(for: at))
+        let seconds = local.truncatingRemainder(dividingBy: 86400)
+        let minute = Int((seconds < 0 ? seconds + 86400 : seconds) / 60)
+        guard let value = profile.isfProfile?.sensitivity(atMinute: minute) else { return nil }
         let number = NSDecimalNumber(decimal: value).doubleValue
         return number.isFinite ? number : nil
     }
@@ -533,35 +569,35 @@ enum HealthIngestLoopCapture {
         return .object(fields)
     }
 
-    private static func dynamicIsf(_ variables: TrioCustomOrefVariables) -> HealthIngestJSON {
+    private static func dynamicIsf(_ variables: TrioCustomOrefVariables, tddHistory: [HealthIngestJSON]) -> HealthIngestJSON {
         .object([
-            "tddHistory": .array(tddHistory()),
+            "tddHistory": .array(tddHistory),
             "weightedAverage": .number(NSDecimalNumber(decimal: variables.weightedAverage).doubleValue),
             "average2h": .number(NSDecimalNumber(decimal: variables.past2hoursAverage).doubleValue)
         ])
     }
 
-    private static func tddHistory() -> [HealthIngestJSON] {
+    private static func loadSources(in zone: TimeZone) -> Sources {
         let context = CoreDataStack.shared.newTaskContext()
-        var rows: [HealthIngestJSON] = []
-        context.performAndWait {
+        return context.performAndWait {
+            let identity = HealthIngestActiveProfile.identity(in: context)
             let request = TDDStored.fetchRequest()
             request.sortDescriptors = [NSSortDescriptor(key: "date", ascending: true)]
             let fetched = (try? context.fetch(request)) ?? []
             let formatter = DateFormatter()
             formatter.calendar = Calendar(identifier: .gregorian)
             formatter.locale = Locale(identifier: "en_US_POSIX")
-            formatter.timeZone = TimeZone.current
+            formatter.timeZone = zone
             formatter.dateFormat = "yyyy-MM-dd"
-            for row in fetched.suffix(60) {
-                guard let date = row.date, let total = row.total else { continue }
-                rows.append(.object([
+            let rows: [HealthIngestJSON] = fetched.suffix(60).compactMap { row in
+                guard let date = row.date, let total = row.total else { return nil }
+                return .object([
                     "date": .string(formatter.string(from: date)),
                     "tdd": .number(total.doubleValue)
-                ]))
+                ])
             }
+            return Sources(identity: identity, tddHistory: rows)
         }
-        return rows
     }
 
     private static func breakdown(_ iob: IobResult) -> HealthIngestJSON {
@@ -591,17 +627,14 @@ enum HealthIngestLoopCapture {
         ])
     }
 
-    private static func storeStat(result: String, error: String?, start: Date, end: Date) {
+    private static func captureStat(result: String, error: String?, start: Date, end: Date) {
+        let stat = Stat(start: start, end: end, result: result, error: error, timeZone: TimeZone.current.identifier)
+        preparation.async { enqueue(.stat(stat)) }
+    }
+
+    private static func storeStat(_ stat: Stat) {
         var pending = stats()
-        pending.append(
-            Stat(
-                start: start,
-                end: end,
-                result: result,
-                error: error,
-                timeZone: TimeZone.current.identifier
-            )
-        )
+        pending.append(stat)
         if pending.count > 40 { pending.removeFirst(pending.count - 40) }
         saveStats(pending)
     }
@@ -624,8 +657,6 @@ enum HealthIngestLoopCapture {
     }
 
     private static func file(_ name: String) -> URL? {
-        isolation.lock()
-        defer { isolation.unlock() }
         if let directoryOverride {
             try? FileManager.default.createDirectory(at: directoryOverride, withIntermediateDirectories: true)
             return directoryOverride.appendingPathComponent(name)
@@ -648,19 +679,6 @@ enum HealthIngestActiveProfile {
         var id: UUID
         /// Stored name. Nil when the row has none. Never filled in from other text.
         var name: String?
-    }
-
-    /// Test seam. Production leaves this nil and reads the store.
-    static var lookupOverride: (() -> Identity?)?
-
-    static func current() -> Identity? {
-        if let lookupOverride { return lookupOverride() }
-        let context = CoreDataStack.shared.newTaskContext()
-        var found: Identity?
-        context.performAndWait {
-            found = identity(in: context)
-        }
-        return found
     }
 
     /// The active row's id and stored name. An inactive row is not a match, even when its name is the same.

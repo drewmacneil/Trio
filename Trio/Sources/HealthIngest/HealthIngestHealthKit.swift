@@ -788,6 +788,7 @@ final class HealthIngestHealthKitReader {
                     chunkStart: cursor,
                     chunkEnd: page.end,
                     timeoutSeconds: spec.timeout,
+                    chunkSpan: chunk,
                     shrinkChunk: nil
                 )
                 return Self.pausedFailure()
@@ -840,6 +841,7 @@ final class HealthIngestHealthKitReader {
                 chunkStart: cursor,
                 chunkEnd: page.end,
                 timeoutSeconds: spec.timeout,
+                chunkSpan: chunk,
                 shrinkChunk: timedOut ? chunk : nil
             )
             if HealthIngestProtectedData.isDatabaseInaccessible(error) {
@@ -896,7 +898,8 @@ final class HealthIngestHealthKitReader {
         resolveReadErrors(recordType: recordType, at: at)
     }
 
-    /// `shrinkChunk` is the span that timed out. Other failures keep the span and still log.
+    /// `chunkSpan` is the span this read requested. `shrinkChunk` is that same
+    /// span when a timeout should halve it. Other failures keep the span and still log.
     private func recordReadError(
         recordType: String,
         code: Int,
@@ -904,6 +907,7 @@ final class HealthIngestHealthKitReader {
         chunkStart: Date,
         chunkEnd: Date?,
         timeoutSeconds: TimeInterval,
+        chunkSpan: TimeInterval,
         shrinkChunk: TimeInterval?
     ) {
         updateState(recordType: recordType) { state in
@@ -924,7 +928,8 @@ final class HealthIngestHealthKitReader {
             at: at,
             chunkStart: chunkStart,
             chunkEnd: chunkEnd,
-            timeoutSeconds: timeoutSeconds
+            timeoutSeconds: timeoutSeconds,
+            chunkSpanSeconds: Int(chunkSpan.rounded())
         )
         disk.saveReadErrorLog(log)
     }

@@ -209,6 +209,10 @@ struct HealthIngestReadErrorEvent: Codable, Equatable, Identifiable {
     var chunkStart: Date
     var chunkEnd: Date?
     var timeoutSeconds: TimeInterval
+    /// Span the failed read requested, in whole seconds. This is the chunk
+    /// setting, not the length of the date window, which can end sooner.
+    /// Logs written before this field omit it.
+    var chunkSpanSeconds: Int? = nil
 }
 
 /// On-disk HealthKit read failures, beside the reject log. Newest last. The cap counts
@@ -235,6 +239,7 @@ struct HealthIngestReadErrorLog: Codable, Equatable {
         chunkStart: Date,
         chunkEnd: Date?,
         timeoutSeconds: TimeInterval,
+        chunkSpanSeconds: Int,
         id: UUID = UUID()
     ) {
         events.append(
@@ -247,7 +252,8 @@ struct HealthIngestReadErrorLog: Codable, Equatable {
                 resolvedAt: nil,
                 chunkStart: chunkStart,
                 chunkEnd: chunkEnd,
-                timeoutSeconds: timeoutSeconds
+                timeoutSeconds: timeoutSeconds,
+                chunkSpanSeconds: chunkSpanSeconds
             )
         )
         if events.count > Self.capacity {

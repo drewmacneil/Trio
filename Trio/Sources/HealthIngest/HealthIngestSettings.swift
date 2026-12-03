@@ -247,8 +247,34 @@ enum HealthIngestReadErrorCopy {
         String(code)
     }
 
+    /// The trailing code on a Diagnostics row. A locked-database row keeps the
+    /// raw number and labels it, so "6" is not a bare count. The string is the
+    /// digits themselves, with no grouping separator.
+    static func trailingCode(kind: HealthIngestReadErrorKind, code: Int) -> String {
+        let raw = codeText(code)
+        switch kind {
+        case .databaseInaccessible:
+            return "Code \(raw)"
+        case .timedOut, .other:
+            return raw
+        }
+    }
+
+    /// Display name as it reads inside a sentence. Lowercasing the whole name
+    /// turns "Apple Health glucose" into "apple health glucose". A proper name
+    /// or an acronym keeps its capitals. An ordinary title drops only its first
+    /// capital, so "Heart rate" reads as "heart rate".
+    static func sentenceName(_ recordType: String) -> String {
+        let name = HealthIngestType.displayName(recordType)
+        guard let first = name.first else { return name }
+        if name.dropFirst().contains(where: \.isUppercase) {
+            return name
+        }
+        return first.lowercased() + name.dropFirst()
+    }
+
     static func label(kind: HealthIngestReadErrorKind, recordType: String) -> String {
-        let name = HealthIngestType.displayName(recordType).lowercased()
+        let name = sentenceName(recordType)
         switch kind {
         case .timedOut:
             return "Timed out reading \(name)"
@@ -257,6 +283,26 @@ enum HealthIngestReadErrorCopy {
         case .other:
             return "Couldn't read \(name)"
         }
+    }
+
+    /// Compact span for a Diagnostics row: "6 h chunk", "45 min chunk".
+    static func chunkLabel(seconds: Int) -> String {
+        let span = max(0, seconds)
+        if span > 0, span % 86_400 == 0 {
+            return "\(span / 86_400) d chunk"
+        }
+        if span > 0, span % 3600 == 0 {
+            return "\(span / 3600) h chunk"
+        }
+        if span > 0, span % 60 == 0 {
+            return "\(span / 60) min chunk"
+        }
+        return "\(span) s chunk"
+    }
+
+    /// The type's span now, distinct from the span stored on the log row.
+    static func currentChunkLabel(seconds: Int) -> String {
+        "Current \(chunkLabel(seconds: seconds))"
     }
 
     static func spanText(_ seconds: TimeInterval) -> String {
@@ -292,6 +338,34 @@ enum HealthIngestReadErrorCopy {
         let startText = when(start, now: now, calendar: calendar)
         guard let end else { return startText }
         return "\(startText) – \(when(end, now: now, calendar: calendar))"
+    }
+}
+
+/// The lines of one Diagnostics read-error row. The recorded span comes from
+/// `chunkSpanSeconds`. The current span is the type's span now, and only an
+/// open row shows it.
+struct HealthIngestReadErrorRowCopy: Equatable {
+    var title: String
+    var reason: String
+    var code: String
+    var recordedChunk: String?
+    var currentChunk: String?
+
+    static func lines(event: HealthIngestReadErrorEvent, currentSpan: TimeInterval?) -> Self {
+        let recorded = event.chunkSpanSeconds.map { HealthIngestReadErrorCopy.chunkLabel(seconds: $0) }
+        let current: String?
+        if event.resolvedAt == nil, let currentSpan {
+            current = HealthIngestReadErrorCopy.currentChunkLabel(seconds: Int(currentSpan.rounded()))
+        } else {
+            current = nil
+        }
+        return Self(
+            title: HealthIngestType.displayName(event.recordType),
+            reason: HealthIngestReadErrorCopy.label(kind: event.kind, recordType: event.recordType),
+            code: HealthIngestReadErrorCopy.trailingCode(kind: event.kind, code: event.code),
+            recordedChunk: recorded,
+            currentChunk: current
+        )
     }
 }
 

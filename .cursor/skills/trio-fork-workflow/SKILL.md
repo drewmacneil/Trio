@@ -49,7 +49,7 @@ On this worker `TRIO_CI_SCRIPTS` is `/Users/Shared/trio-ci-scripts`. Run it from
 
 Plan on about 25–30 minutes. One full run on this machine, with no filter, finished in about 27 minutes (1172 tests, `TEST SUCCEEDED`). The script prints a short summary and the log path, restores every tracked `Package.resolved`, and does not need its output piped through `head` or `tail`.
 
-This machine's selected Xcode is 26.3 (`/Applications/Xcode-26.3.0.app`). Build Trio's archive job on CI runs on the `xcode-27` runner and selects `/Applications/Xcode_27.0.app`. The other jobs in that workflow, and in the reusable workflows it calls, use `ubuntu-26.04` or `macos-26` and do not select an Xcode. That runner split is fork-pinned; see Upstream-sync conflicts. A green local run does not prove the CI compile. The workflow's own pre-archive step tests only `TrioTests/HealthIngestTests` and `TrioTests/LiveActivityChartTests`. That step does not replace the local full gate.
+This machine's selected Xcode is 26.3 (`/Applications/Xcode-26.3.0.app`). Build Trio's archive job on CI runs on the `xcode-27` runner and selects `/Applications/Xcode_27.0.app`. The other jobs in that workflow, and in the reusable workflows it calls, use `ubuntu-26.04` or `macos-26` and do not select an Xcode. That runner split is fork-pinned; see Upstream-sync conflicts. A green local run does not prove the CI compile. The workflow's own pre-archive step tests `TrioTests/HealthIngestTests`, `TrioTests/HealthIngestDosingIdentityTests`, `TrioTests/HealthIngestContractTests`, `TrioTests/LiveActivityChartTests`, and the OpenAPS suites. That step does not replace the local full gate.
 
 ## Pull requests
 

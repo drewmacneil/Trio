@@ -33,6 +33,8 @@ enum HealthIngestWire {
     static let profileIDPrefix = "profile"
     static let settingsIDPrefix = "settings"
     static let effectiveIDPrefix = "effective"
+    /// Closed payload key on `settings_activation`. The value is a `settings:<32 hex>` id.
+    static let settingsActivationSnapshotField = "settingsSnapshotId"
 
     static func authorizationValue(token: String) -> String {
         "Bearer \(token)"
@@ -202,6 +204,7 @@ enum HealthIngestType {
     static let tempTarget = "temp_target"
     static let profileSnapshot = "profile_snapshot"
     static let settingsSnapshot = "settings_snapshot"
+    static let settingsActivation = "settings_activation"
     static let smb = "smb"
     static let loopCycle = "loop_cycle"
     static let pumpEvent = "pump_event"
@@ -256,6 +259,7 @@ enum HealthIngestType {
         case tempTarget: return "Temp target"
         case profileSnapshot: return "Profile snapshot"
         case settingsSnapshot: return "Settings snapshot"
+        case settingsActivation: return "Settings activation"
         case smb: return "SMB"
         case loopCycle: return "Loop cycle"
         case pumpEvent: return "Pump event"
@@ -306,6 +310,7 @@ enum HealthIngestType {
         pumpEvent,
         restingHR,
         settingsSnapshot,
+        settingsActivation,
         sleepStage,
         smb,
         tempBasal,

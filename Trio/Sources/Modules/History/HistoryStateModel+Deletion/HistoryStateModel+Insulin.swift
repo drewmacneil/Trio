@@ -71,8 +71,10 @@ extension History.StateModel {
                     self.provider.deleteInsulinFromTidepool(withSyncId: id, amount: bolusAmount as Decimal, at: timestamp)
                 }
 
+                let ingestTarget = HealthIngestDiabetesAdapter.pumpTarget(treatmentToDelete)
                 taskContext.delete(treatmentToDelete)
                 try taskContext.save()
+                if let ingestTarget { HealthIngestDeletionOutbox.note([ingestTarget]) }
 
                 info(.treatments, "Insulin entry deleted")
             } catch {

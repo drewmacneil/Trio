@@ -309,7 +309,41 @@ jobs:
             COMPILER_INDEX_STORE_ENABLE=NO \
             test \
             -only-testing:TrioTests/HealthIngestTests \
+            -only-testing:TrioTests/HealthIngestDosingIdentityTests \
+            -only-testing:TrioTests/HealthIngestContractTests \
             -only-testing:TrioTests/LiveActivityChartTests \
+            -only-testing:TrioTests/BasalTests \
+            -only-testing:TrioTests/CalculateIobTests \
+            -only-testing:TrioTests/CalculateIobTotalTests \
+            -only-testing:TrioTests/CalculateTempTreatmentsTests \
+            -only-testing:TrioTests/CarbRatioTests \
+            -only-testing:TrioTests/DetermineBasalAggressiveDosingTests \
+            -only-testing:TrioTests/DetermineBasalEarlyExitTests \
+            -only-testing:TrioTests/DetermineBasalEnableSmbTests \
+            -only-testing:TrioTests/DetermineBasalEventualOrForecastGlucoseLessThanMaxTests \
+            -only-testing:TrioTests/DetermineBasalGlucoseFallingFasterThanExpectedTests \
+            -only-testing:TrioTests/DetermineBasalIobGreaterThanMaxTests \
+            -only-testing:TrioTests/DetermineBasalSmbMicroBolusTests \
+            -only-testing:TrioTests/DetermineLastSiteChangeTests \
+            -only-testing:TrioTests/DynamicISFTests \
+            -only-testing:TrioTests/ExpectedDeltaTests \
+            -only-testing:TrioTests/HandleLowEventualGlucoseTests \
+            -only-testing:TrioTests/ISFTests \
+            -only-testing:TrioTests/IobConsecutiveEventsTests \
+            -only-testing:TrioTests/IobGenerateTests \
+            -only-testing:TrioTests/IobSuspendTests \
+            -only-testing:TrioTests/MealCobBucketingTests \
+            -only-testing:TrioTests/MealCobTests \
+            -only-testing:TrioTests/MealHistoryTests \
+            -only-testing:TrioTests/MealTotalTests \
+            -only-testing:TrioTests/ParityGoldenTests \
+            -only-testing:TrioTests/ParityPerformanceTests \
+            -only-testing:TrioTests/ProfileGeneratorTests \
+            -only-testing:TrioTests/RoundBasalTests \
+            -only-testing:TrioTests/SetTempBasalTests \
+            -only-testing:TrioTests/TargetTests \
+            -only-testing:TrioTests/TempTargetDeviationTests \
+            -only-testing:TrioTests/WallClockParityTests \
             2>&1 | tee xcodebuild-fork-gate.log
 
       - name: Upload fork test gate log

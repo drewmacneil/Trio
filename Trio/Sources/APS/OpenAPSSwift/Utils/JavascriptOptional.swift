@@ -27,3 +27,5 @@ extension JavascriptOptional: Codable where T: Codable {
         }
     }
 }
+
+extension JavascriptOptional: Sendable where T: Sendable {}

@@ -41,6 +41,11 @@ final class TrioUserNotificationAlertScheduler {
             AlertUserInfoKey.managerIdentifier.rawValue: alert.identifier.managerIdentifier,
             AlertUserInfoKey.alertIdentifier.rawValue: alert.identifier.alertIdentifier
         ]
+        if alert.identifier == .mealTimeReminderEat,
+           let reminderID = alert.metadata?[WatchMessageKeys.mealReminderID]?.wrapped as? String
+        {
+            content.userInfo[WatchMessageKeys.mealReminderID] = reminderID
+        }
         content.interruptionLevel = alert.interruptionLevel.unNotificationLevel
         content.sound = silenced ? nil : sound(for: alert, muted: muted, soundURL: soundURL)
         // Surface the four quick-snooze actions (15 min / 1 h / 3 h / 6 h)

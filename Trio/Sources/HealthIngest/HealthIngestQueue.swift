@@ -82,6 +82,7 @@ struct HealthIngestSpillManifest: Codable, Equatable {
 struct HealthIngestEnqueueResult: Equatable {
     var queued: Int
     var oversized: Int
+    var succeeded: Bool
 }
 
 struct HealthIngestRejectReason: Codable, Equatable {
@@ -187,12 +188,16 @@ enum HealthIngestReadErrorKind: String, Codable, Equatable {
     case databaseInaccessible
     case other
 
-    static func classify(_ code: Int) -> Self {
+    static func classify(_ code: Int, domain: String? = nil) -> Self {
+        if code == HealthIngestProtectedData.databaseInaccessibleCode {
+            if let domain, domain != HealthIngestProtectedData.errorDomain {
+                return .other
+            }
+            return .databaseInaccessible
+        }
         switch code {
         case HealthIngestBackfillErrorCode.timedOut:
             return .timedOut
-        case HealthIngestProtectedData.databaseInaccessibleCode:
-            return .databaseInaccessible
         default:
             return .other
         }
@@ -213,6 +218,8 @@ struct HealthIngestReadErrorEvent: Codable, Equatable, Identifiable {
     /// setting, not the length of the date window, which can end sooner.
     /// Logs written before this field omit it.
     var chunkSpanSeconds: Int? = nil
+    /// Nil on rows written before incremental and backfill failures were stored separately.
+    var mode: HealthIngestReadMode? = nil
 }
 
 /// On-disk HealthKit read failures, beside the reject log. Newest last. The cap counts
@@ -239,7 +246,9 @@ struct HealthIngestReadErrorLog: Codable, Equatable {
         chunkStart: Date,
         chunkEnd: Date?,
         timeoutSeconds: TimeInterval,
-        chunkSpanSeconds: Int,
+        chunkSpanSeconds: Int?,
+        mode: HealthIngestReadMode? = nil,
+        errorDomain: String? = nil,
         id: UUID = UUID()
     ) {
         events.append(
@@ -247,13 +256,14 @@ struct HealthIngestReadErrorLog: Codable, Equatable {
                 id: id,
                 recordType: recordType,
                 code: code,
-                kind: HealthIngestReadErrorKind.classify(code),
+                kind: HealthIngestReadErrorKind.classify(code, domain: errorDomain),
                 at: at,
                 resolvedAt: nil,
                 chunkStart: chunkStart,
                 chunkEnd: chunkEnd,
                 timeoutSeconds: timeoutSeconds,
-                chunkSpanSeconds: chunkSpanSeconds
+                chunkSpanSeconds: chunkSpanSeconds,
+                mode: mode
             )
         )
         if events.count > Self.capacity {
@@ -262,8 +272,18 @@ struct HealthIngestReadErrorLog: Codable, Equatable {
     }
 
     mutating func resolve(recordType: String, at: Date) {
+        resolve(recordType: recordType, mode: nil, at: at)
+    }
+
+    /// `mode` nil resolves every open row for the type. A named mode leaves the other mode open.
+    /// Rows written before modes existed resolve with a backfill success.
+    mutating func resolve(recordType: String, mode: HealthIngestReadMode?, at: Date) {
         for index in events.indices where events[index].recordType == recordType && events[index].resolvedAt == nil {
-            events[index].resolvedAt = at
+            let stored = events[index].mode
+            let matches = mode == nil || stored == mode || (stored == nil && mode == .backfill)
+            if matches {
+                events[index].resolvedAt = at
+            }
         }
     }
 }
@@ -305,11 +325,13 @@ final class HealthIngestDisk {
         load([HealthIngestQueuedRecord].self, name: name) ?? []
     }
 
-    func saveQueue(_ items: [HealthIngestQueuedRecord]) {
+    @discardableResult
+    func saveQueue(_ items: [HealthIngestQueuedRecord]) -> Bool {
         saveQueue(items, named: "queue.json")
     }
 
-    func saveQueue(_ items: [HealthIngestQueuedRecord], named name: String) {
+    @discardableResult
+    func saveQueue(_ items: [HealthIngestQueuedRecord], named name: String) -> Bool {
         save(items, name: name)
     }
 
@@ -323,11 +345,13 @@ final class HealthIngestDisk {
         load(HealthIngestSpillManifest.self, name: name) ?? HealthIngestSpillManifest()
     }
 
-    func saveSpillManifest(_ manifest: HealthIngestSpillManifest) {
+    @discardableResult
+    func saveSpillManifest(_ manifest: HealthIngestSpillManifest) -> Bool {
         saveSpillManifest(manifest, named: "queue-spill.json")
     }
 
-    func saveSpillManifest(_ manifest: HealthIngestSpillManifest, named name: String) {
+    @discardableResult
+    func saveSpillManifest(_ manifest: HealthIngestSpillManifest, named name: String) -> Bool {
         save(manifest, name: name)
     }
 
@@ -339,11 +363,13 @@ final class HealthIngestDisk {
         load([HealthIngestQueuedRecord].self, name: "\(prefix)\(id).json") ?? []
     }
 
-    func saveSpillSegment(_ id: Int, _ items: [HealthIngestQueuedRecord]) {
+    @discardableResult
+    func saveSpillSegment(_ id: Int, _ items: [HealthIngestQueuedRecord]) -> Bool {
         saveSpillSegment(prefix: "queue-spill-", id: id, items)
     }
 
-    func saveSpillSegment(prefix: String, id: Int, _ items: [HealthIngestQueuedRecord]) {
+    @discardableResult
+    func saveSpillSegment(prefix: String, id: Int, _ items: [HealthIngestQueuedRecord]) -> Bool {
         save(items, name: "\(prefix)\(id).json")
     }
 
@@ -361,7 +387,8 @@ final class HealthIngestDisk {
         load([HealthIngestReceipt].self, name: "receipts.json") ?? []
     }
 
-    func saveReceipts(_ receipts: [HealthIngestReceipt]) {
+    @discardableResult
+    func saveReceipts(_ receipts: [HealthIngestReceipt]) -> Bool {
         save(receipts, name: "receipts.json")
     }
 
@@ -376,16 +403,18 @@ final class HealthIngestDisk {
         return anchors
     }
 
-    func saveAnchors(_ anchors: [String: Data]) {
+    @discardableResult
+    func saveAnchors(_ anchors: [String: Data]) -> Bool {
         let stored = anchors.mapValues { $0.base64EncodedString() }
-        save(stored, name: "anchors.json")
+        return save(stored, name: "anchors.json")
     }
 
     func loadCursors() -> [String: Date] {
         load([String: Date].self, name: "cursors.json") ?? [:]
     }
 
-    func saveCursors(_ cursors: [String: Date]) {
+    @discardableResult
+    func saveCursors(_ cursors: [String: Date]) -> Bool {
         save(cursors, name: "cursors.json")
     }
 
@@ -409,7 +438,8 @@ final class HealthIngestDisk {
         load([String: Date].self, name: "first-seen.json") ?? [:]
     }
 
-    func saveFirstSeen(_ seen: [String: Date]) {
+    @discardableResult
+    func saveFirstSeen(_ seen: [String: Date]) -> Bool {
         save(seen, name: "first-seen.json")
     }
 
@@ -418,7 +448,8 @@ final class HealthIngestDisk {
         load([String: [String]].self, name: "uploaded-ids.json") ?? [:]
     }
 
-    func saveUploadedIDs(_ ids: [String: [String]]) {
+    @discardableResult
+    func saveUploadedIDs(_ ids: [String: [String]]) -> Bool {
         save(ids, name: "uploaded-ids.json")
     }
 
@@ -549,24 +580,39 @@ final class HealthIngestDisk {
         load(Bool.self, name: "priority-migrated.json") ?? false
     }
 
-    func savePriorityMigrated() {
+    @discardableResult
+    func savePriorityMigrated() -> Bool {
         save(true, name: "priority-migrated.json")
     }
 
     private func load<T: Decodable>(_ type: T.Type, name: String) -> T? {
-        lock.lock()
-        defer { lock.unlock() }
-        let url = directory.appendingPathComponent(name)
-        guard let data = try? Data(contentsOf: url) else { return nil }
-        return try? decoder.decode(type, from: data)
+        try? read(type, name: name)
     }
 
-    private func save(_ value: some Encodable, name: String) {
+    /// An absent optional file is distinct from an unreadable or malformed file.
+    func read<T: Decodable>(_ type: T.Type, name: String) throws -> T? {
         lock.lock()
         defer { lock.unlock() }
         let url = directory.appendingPathComponent(name)
-        guard let data = try? encoder.encode(value) else { return }
-        try? data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        do {
+            return try decoder.decode(type, from: Data(contentsOf: url))
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    @discardableResult
+    private func save(_ value: some Encodable, name: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        let url = directory.appendingPathComponent(name)
+        do {
+            let data = try encoder.encode(value)
+            try data.write(to: url, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+            return true
+        } catch {
+            return false
+        }
     }
 }
 
@@ -652,32 +698,53 @@ actor HealthIngestQueue {
             manifestName: "priority-spill.json",
             segmentPrefix: "priority-spill-"
         )
+
+        func segmentName(_ id: Int) -> String { "\(segmentPrefix)\(id).json" }
     }
 
     private final class Lane {
         var items: [HealthIngestQueuedRecord]
-        var windowKeys: Set<String>
         var spill: HealthIngestSpillManifest
+        /// A key points to its newest segment. Old builds could append the same key
+        /// more than once. Keep only the index in memory, not the spilled payloads.
+        var spillKeys: [String: Int]
+        var spilledBackfillKeys: Set<String>
+        var needsWindowRewrite = false
         let files: LaneFiles
 
-        var count: Int { items.count + spill.count }
+        var count: Int { items.count + spillKeys.count }
+        var backfillCount: Int { items.reduce(spilledBackfillKeys.count) { $0 + ($1.fromBackfill ? 1 : 0) } }
 
         init(
-            items: [HealthIngestQueuedRecord],
-            windowKeys: Set<String>,
-            spill: HealthIngestSpillManifest,
+            items: [HealthIngestQueuedRecord] = [],
+            spill: HealthIngestSpillManifest = HealthIngestSpillManifest(),
+            spillKeys: [String: Int] = [:],
+            spilledBackfillKeys: Set<String> = [],
             files: LaneFiles
         ) {
             self.items = items
-            self.windowKeys = windowKeys
             self.spill = spill
+            self.spillKeys = spillKeys
+            self.spilledBackfillKeys = spilledBackfillKeys
             self.files = files
+        }
+
+        func index(_ row: HealthIngestQueuedRecord, segmentID: Int) {
+            let key = HealthIngestQueue.key(row.record)
+            spillKeys[key] = segmentID
+            if row.fromBackfill {
+                spilledBackfillKeys.insert(key)
+            } else {
+                spilledBackfillKeys.remove(key)
+            }
         }
     }
 
     private let disk: HealthIngestDisk
-    private let priority: Lane
-    private let regular: Lane
+    private var priority: Lane
+    private var regular: Lane
+    private var lanesLoaded: Bool
+    private var priorityMigrated: Bool
     private var receipts: [HealthIngestReceipt]
     private var receiptByKey: [String: HealthIngestReceipt]
     private var firstSeen: [String: Date]
@@ -687,125 +754,121 @@ actor HealthIngestQueue {
     static let receiptCap = 4000
     static let rejectedReceiptCap = 2000
     private let snapshotInterval: TimeInterval = 24 * 3600
-    /// HealthKit history rows inside the regular lane, including spill.
-    private var backfillWaiting: Int
-
     init(disk: HealthIngestDisk) {
         self.disk = disk
-        regular = Self.loadLane(.regular, disk: disk)
-        priority = Self.loadLane(.priority, disk: disk)
-        if !disk.loadPriorityMigrated() {
-            Self.migrateLegacyPriorityRows(disk: disk, regular: regular, priority: priority)
-            disk.savePriorityMigrated()
+        let regular = try? Self.loadLane(.regular, disk: disk)
+        let priority = try? Self.loadLane(.priority, disk: disk)
+        self.regular = regular ?? Lane(files: .regular)
+        self.priority = priority ?? Lane(files: .priority)
+        lanesLoaded = regular != nil && priority != nil
+        priorityMigrated = disk.loadPriorityMigrated()
+        if let regular, let priority {
+            if !priorityMigrated, Self.migrateLegacyPriorityRows(disk: disk, regular: regular, priority: priority) {
+                priorityMigrated = disk.savePriorityMigrated()
+            }
+            Self.refillWindow(regular, disk: disk)
+            Self.refillWindow(priority, disk: disk)
+            disk.saveBackfillWaiting(regular.backfillCount)
         }
         let stored = disk.loadReceipts()
         receipts = stored
         receiptByKey = Dictionary(stored.map { ($0.key, $0) }, uniquingKeysWith: { _, new in new })
         firstSeen = disk.loadFirstSeen()
-        if let stored = disk.loadBackfillWaiting() {
-            backfillWaiting = stored
-        } else {
-            backfillWaiting = Self.countBackfill(in: regular, disk: disk)
-            disk.saveBackfillWaiting(backfillWaiting)
-        }
     }
 
-    private static func countBackfill(in lane: Lane, disk: HealthIngestDisk) -> Int {
-        var count = lane.items.reduce(0) { $0 + ($1.fromBackfill ? 1 : 0) }
-        for segment in lane.spill.segments {
-            let rows = disk.loadSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id)
-            count += rows.reduce(0) { $0 + ($1.fromBackfill ? 1 : 0) }
+    private func prepareLanes() -> Bool {
+        if !lanesLoaded {
+            guard let regular = try? Self.loadLane(.regular, disk: disk),
+                  let priority = try? Self.loadLane(.priority, disk: disk)
+            else { return false }
+            self.regular = regular
+            self.priority = priority
+            lanesLoaded = true
         }
-        return count
+        if !priorityMigrated {
+            guard Self.migrateLegacyPriorityRows(disk: disk, regular: regular, priority: priority),
+                  disk.savePriorityMigrated()
+            else { return false }
+            priorityMigrated = true
+        }
+        return true
     }
 
-    private func noteBackfillChange(_ delta: Int) {
-        guard delta != 0 else { return }
-        backfillWaiting = max(0, backfillWaiting + delta)
-        disk.saveBackfillWaiting(backfillWaiting)
+    private static func uniqueRows(_ rows: [HealthIngestQueuedRecord]) -> [HealthIngestQueuedRecord] {
+        var seen = Set<String>()
+        return rows.reversed().filter { seen.insert(key($0.record)).inserted }.reversed()
     }
 
     /// A queue file written before spill segments existed can hold tens of thousands
     /// of rows. Move the excess to segments once so memory is bounded from here on.
-    private static func loadLane(_ files: LaneFiles, disk: HealthIngestDisk) -> Lane {
-        var window = disk.loadQueue(named: files.queueName)
-        var manifest = disk.loadSpillManifest(named: files.manifestName)
-        if window.count > windowCap {
-            let excess = Array(window[windowCap...])
-            window = Array(window[..<windowCap])
-            var start = 0
-            while start < excess.count {
-                let end = min(start + segmentSize, excess.count)
-                let chunk = Array(excess[start ..< end])
-                disk.saveSpillSegment(prefix: files.segmentPrefix, id: manifest.nextID, chunk)
-                manifest.segments.append(HealthIngestSpillSegment(id: manifest.nextID, count: chunk.count))
-                manifest.nextID += 1
-                start = end
+    private static func loadLane(_ files: LaneFiles, disk: HealthIngestDisk) throws -> Lane {
+        let window = try disk.read([HealthIngestQueuedRecord].self, name: files.queueName) ?? []
+        let uniqueWindow = uniqueRows(window)
+        let windowByKey = Dictionary(uniqueKeysWithValues: uniqueWindow.map { (key($0.record), $0) })
+        let manifest = try disk.read(HealthIngestSpillManifest.self, name: files.manifestName) ?? HealthIngestSpillManifest()
+        let lane = Lane(spill: manifest, files: files)
+        var stagedWindowKeys = Set<String>()
+        for segment in manifest.segments {
+            guard let rows = try disk.read([HealthIngestQueuedRecord].self, name: files.segmentName(segment.id)) else {
+                throw CocoaError(.fileReadNoSuchFile)
             }
-            disk.saveSpillManifest(manifest, named: files.manifestName)
-            disk.saveQueue(window, named: files.queueName)
+            for row in rows {
+                let rowKey = key(row.record)
+                lane.index(row, segmentID: segment.id)
+                if windowByKey[rowKey] == row { stagedWindowKeys.insert(rowKey) }
+            }
         }
-        // Pull the oldest segments back in until the window is half full.
-        while window.count < windowCap / 2, let first = manifest.segments.first {
-            window.append(contentsOf: disk.loadSpillSegment(prefix: files.segmentPrefix, id: first.id))
-            manifest.segments.removeFirst()
-            disk.saveQueue(window, named: files.queueName)
-            disk.saveSpillManifest(manifest, named: files.manifestName)
-            disk.deleteSpillSegment(prefix: files.segmentPrefix, id: first.id)
+        // A legacy enqueue could put an updated spilled ID in a partly drained
+        // window. Commit that update to the spill owner before hiding the window
+        // copy. Identical copies are from a split/refill; use the last spill row.
+        var edits: [Int: [String: HealthIngestQueuedRecord]] = [:]
+        for (rowKey, row) in windowByKey where !stagedWindowKeys.contains(rowKey) {
+            if let id = lane.spillKeys[rowKey] {
+                edits[id, default: [:]][rowKey] = row
+            }
         }
-        return Lane(
-            items: window,
-            windowKeys: Set(window.map { key($0.record) }),
-            spill: manifest,
-            files: files
-        )
+        for (id, changed) in edits {
+            guard let stored = readSegment(id, lane: lane, disk: disk) else { throw CocoaError(.fileReadUnknown) }
+            let rows = stored.map { changed[key($0.record)] ?? $0 }
+            guard disk.saveSpillSegment(prefix: files.segmentPrefix, id: id, rows) else {
+                throw CocoaError(.fileWriteUnknown)
+            }
+            for row in changed.values { lane.index(row, segmentID: id) }
+        }
+        lane.items = uniqueWindow.filter { lane.spillKeys[key($0.record)] == nil }
+        lane.needsWindowRewrite = lane.items.count != window.count
+        if lane.items.count > windowCap {
+            let excess = Array(lane.items[windowCap...])
+            if writeSpill(excess, lane: lane, disk: disk) {
+                // The old file is still safe if shrinking it fails.
+                lane.items.removeLast(excess.count)
+                lane.needsWindowRewrite = !disk.saveQueue(lane.items, named: files.queueName)
+            }
+        }
+        return lane
     }
 
     /// Copies Trio rows out of the original queue, then removes them. The copy is saved
     /// first so a crash leaves a duplicate, which the server upserts, rather than a gap.
-    private static func migrateLegacyPriorityRows(disk: HealthIngestDisk, regular: Lane, priority: Lane) {
-        var moved: [HealthIngestQueuedRecord] = []
-        moved.append(contentsOf: regular.items.filter { HealthIngestType.isPriorityLane($0.record.type) })
-        var segmentRows: [(segment: HealthIngestSpillSegment, stay: [HealthIngestQueuedRecord], go: [HealthIngestQueuedRecord])] =
-            []
+    private static func migrateLegacyPriorityRows(disk: HealthIngestDisk, regular: Lane, priority: Lane) -> Bool {
+        var moved = regular.items.filter { HealthIngestType.isPriorityLane($0.record.type) }
         for segment in regular.spill.segments {
-            let rows = disk.loadSpillSegment(prefix: regular.files.segmentPrefix, id: segment.id)
-            let go = rows.filter { HealthIngestType.isPriorityLane($0.record.type) }
-            let stay = rows.filter { !HealthIngestType.isPriorityLane($0.record.type) }
-            if !go.isEmpty {
-                moved.append(contentsOf: go)
-            }
-            segmentRows.append((segment, stay, go))
+            guard let rows = readSegment(segment.id, lane: regular, disk: disk) else { return false }
+            moved.append(contentsOf: rows.filter {
+                HealthIngestType.isPriorityLane($0.record.type) && regular.spillKeys[key($0.record)] == segment.id
+            })
         }
-        guard !moved.isEmpty else { return }
-
-        var seen = keys(in: priority, disk: disk)
-        var fresh: [HealthIngestQueuedRecord] = []
-        for row in moved where seen.insert(key(row.record)).inserted {
-            fresh.append(row)
+        guard !moved.isEmpty else { return true }
+        let windowKeys = Set(priority.items.map { key($0.record) })
+        let fresh = uniqueRows(moved).filter {
+            let rowKey = key($0.record)
+            return !windowKeys.contains(rowKey) && priority.spillKeys[rowKey] == nil
         }
-        appendPending(fresh, to: priority, disk: disk)
-
-        regular.items.removeAll { HealthIngestType.isPriorityLane($0.record.type) }
-        regular.windowKeys = Set(regular.items.map { key($0.record) })
-        var kept: [HealthIngestSpillSegment] = []
-        for entry in segmentRows {
-            if entry.go.isEmpty {
-                kept.append(entry.segment)
-                continue
-            }
-            if entry.stay.isEmpty {
-                disk.deleteSpillSegment(prefix: regular.files.segmentPrefix, id: entry.segment.id)
-            } else {
-                disk.saveSpillSegment(prefix: regular.files.segmentPrefix, id: entry.segment.id, entry.stay)
-                kept.append(HealthIngestSpillSegment(id: entry.segment.id, count: entry.stay.count))
-            }
-        }
-        regular.spill.segments = kept
-        disk.saveQueue(regular.items, named: regular.files.queueName)
-        disk.saveSpillManifest(regular.spill, named: regular.files.manifestName)
-        refillWindow(regular, disk: disk)
-        refillWindow(priority, disk: disk)
+        let room = max(0, windowCap - priority.items.count)
+        guard persistWindow(priority.items + fresh.prefix(room), lane: priority, disk: disk),
+              writeSpill(Array(fresh.dropFirst(room)), lane: priority, disk: disk)
+        else { return false }
+        return removeRows(from: regular, disk: disk) { HealthIngestType.isPriorityLane($0.record.type) }
     }
 
     /// Same `(type, id)` is reused. A changed payload replaces a pending row and is sent again
@@ -813,99 +876,172 @@ actor HealthIngestQueue {
     /// Callers pass at most a few hundred records at a time. Rows beyond the memory window are
     /// written to spill segments, so a large backfill never grows the in-memory queue.
     /// Trio records go to the priority lane. HealthKit records stay on the original lane.
+    @discardableResult
+    func enqueue(_ records: [HealthIngestRecord], fromBackfill: Bool = false, now: Date = Date()) -> Bool {
+        enqueuePage(records, fromBackfill: fromBackfill, now: now).succeeded
+    }
+
+    // Keep source compatibility for callers that inspect the original counters.
+    @_disfavoredOverload
     func enqueue(_ records: [HealthIngestRecord], fromBackfill: Bool = false, now: Date = Date()) -> HealthIngestEnqueueResult {
-        var queued = 0
+        enqueuePage(records, fromBackfill: fromBackfill, now: now)
+    }
+
+    /// False means the caller must keep its cursor/anchor and retry the page.
+    /// A successful subset is retained and deduplicated on retry. Identical pending
+    /// rows (including spill) and matching durable receipts also count as success.
+    func enqueuePage(_ records: [HealthIngestRecord], fromBackfill: Bool = false, now: Date = Date()) -> HealthIngestEnqueueResult {
+        guard !records.isEmpty else { return HealthIngestEnqueueResult(queued: 0, oversized: 0, succeeded: true) }
+        guard prepareLanes() else { return HealthIngestEnqueueResult(queued: 0, oversized: 0, succeeded: false) }
         var oversized = 0
-        var priorityDirty = false
-        var regularDirty = false
-        var priorityOverflow: [HealthIngestQueuedRecord] = []
-        var regularOverflow: [HealthIngestQueuedRecord] = []
-        var firstSeenChanged = false
+        let priorityEdit = EnqueueEdit(priority)
+        let regularEdit = EnqueueEdit(regular)
+        var seen = firstSeen
         for incoming in records {
             var record = incoming
-            if HealthIngestType.contentAddressed.contains(record.type) {
-                if let seen = firstSeen[record.id] {
-                    record.start = seen
-                } else {
-                    firstSeen[record.id] = record.start
-                    firstSeenChanged = true
-                }
-            }
-            // Payload size is the cap. The receipt hash is that same JSON, plus
-            // HealthKit source fields when they are present, so a mapping bump can
-            // resend an accepted id without changing the payload.
             let canonical = HealthIngestCanonicalJSON.string(record.payload)
             let payloadBytes = canonical.utf8.count
             if payloadBytes > HealthIngestWire.maxPayloadBytes {
                 oversized += 1
                 continue
             }
-            let hash = HealthIngestCanonicalJSON.digest(canonical: record.receiptCanonical(payloadCanonical: canonical))
-            let key = Self.key(record)
-            let bytes = Self.estimatedBytes(record, payloadBytes: payloadBytes)
-            let priorityLane = HealthIngestType.isPriorityLane(record.type)
-            let lane = priorityLane ? priority : regular
-            if lane.windowKeys.contains(key), let index = lane.items.firstIndex(where: { Self.key($0.record) == key }) {
-                guard lane.items[index].hash != hash else { continue }
-                if !priorityLane, lane.items[index].fromBackfill != fromBackfill {
-                    noteBackfillChange(fromBackfill ? 1 : -1)
+            if HealthIngestType.contentAddressed.contains(record.type) {
+                if let first = seen[record.id] {
+                    record.start = first
+                } else {
+                    seen[record.id] = record.start
                 }
-                lane.items[index].record = record
-                lane.items[index].bytes = bytes
-                lane.items[index].hash = hash
-                lane.items[index].notBefore = now
-                lane.items[index].fromBackfill = fromBackfill
-                queued += 1
-                if priorityLane { priorityDirty = true } else { regularDirty = true }
-                continue
             }
-            if let receipt = receiptByKey[key], receipt.hash == hash {
-                let daily = Self.isSnapshot(record.type) && receipt.state == .accepted &&
-                    now.timeIntervalSince(receipt.at) >= snapshotInterval
-                guard daily else { continue }
-            }
-            guard bytes > 0 else { continue }
+            let priorityLane = HealthIngestType.isPriorityLane(record.type)
+            let edit = priorityLane ? priorityEdit : regularEdit
+            let key = Self.key(record)
+            let hash = Self.receiptHash(record, canonical: canonical)
             let row = HealthIngestQueuedRecord(
                 record: record,
-                bytes: bytes,
+                bytes: Self.estimatedBytes(record, payloadBytes: payloadBytes),
                 hash: hash,
                 failures: 0,
                 notBefore: now,
                 fromBackfill: fromBackfill && !priorityLane
             )
-            if row.fromBackfill {
-                noteBackfillChange(1)
-            }
-            if lane.items.count < Self.windowCap {
-                lane.items.append(row)
-                lane.windowKeys.insert(key)
-                if priorityLane { priorityDirty = true } else { regularDirty = true }
+            if let index = edit.windowIndex[key] {
+                if Self.shouldReplace(edit.window[index], with: row) {
+                    edit.window[index] = row
+                    edit.windowChanges.insert(key)
+                }
+            } else if let segmentID = edit.lane.spillKeys[key] {
+                if edit.segments[segmentID] == nil {
+                    edit.segments[segmentID] = Self.readSegment(segmentID, lane: edit.lane, disk: disk)
+                }
+                guard let index = edit.segments[segmentID]?.firstIndex(where: { Self.key($0.record) == key }) else {
+                    edit.failed = true
+                    continue
+                }
+                if let old = edit.segments[segmentID]?[index], Self.shouldReplace(old, with: row) {
+                    edit.segments[segmentID]?[index] = row
+                    edit.segmentChanges[segmentID, default: []].insert(key)
+                }
+            } else if let index = edit.overflowIndex[key] {
+                if Self.shouldReplace(edit.overflow[index], with: row) {
+                    edit.overflow[index] = row
+                }
+            } else if let receipt = receiptByKey[key], receipt.hash == hash,
+                      !(record.type == HealthIngestType.deletion && receipt.state == .rejected)
+            {
+                let daily = Self.isSnapshot(record.type) && receipt.state == .accepted &&
+                    now.timeIntervalSince(receipt.at) >= snapshotInterval
+                if daily { edit.append(row, key: key) }
             } else {
-                // A repeat of a spilled row is harmless: the server upserts by (type, id).
-                if priorityLane {
-                    priorityOverflow.append(row)
+                edit.append(row, key: key)
+            }
+        }
+        if seen != firstSeen {
+            guard disk.saveFirstSeen(seen) else {
+                return HealthIngestEnqueueResult(queued: 0, oversized: oversized, succeeded: false)
+            }
+            firstSeen = seen
+        }
+        var queued = 0
+        var succeeded = oversized == 0
+        for edit in [priorityEdit, regularEdit] {
+            if edit.failed { succeeded = false }
+            if edit.windowChanges.isEmpty || Self.persistWindow(edit.window, lane: edit.lane, disk: disk) {
+                queued += edit.windowChanges.count
+            } else {
+                succeeded = false
+            }
+            // A failed refill may have left an old copy in the window file.
+            // Remove it before overwriting its spill owner, so a restart can
+            // never mistake the staged copy for a legacy update.
+            if !edit.segmentChanges.isEmpty, !Self.persistWindow(edit.lane.items, lane: edit.lane, disk: disk) {
+                succeeded = false
+                continue
+            }
+            for (id, changed) in edit.segmentChanges.sorted(by: { $0.key < $1.key }) {
+                guard let rows = edit.segments[id] else { continue }
+                if disk.saveSpillSegment(prefix: edit.lane.files.segmentPrefix, id: id, rows) {
+                    for row in rows where edit.lane.spillKeys[Self.key(row.record)] == id {
+                        edit.lane.index(row, segmentID: id)
+                    }
+                    queued += changed.count
                 } else {
-                    regularOverflow.append(row)
+                    succeeded = false
                 }
             }
-            queued += 1
+            if Self.writeSpill(edit.overflow, lane: edit.lane, disk: disk) {
+                queued += edit.overflow.count
+            } else {
+                succeeded = false
+            }
         }
-        if firstSeenChanged {
-            disk.saveFirstSeen(firstSeen)
+        disk.saveBackfillWaiting(regular.backfillCount)
+        return HealthIngestEnqueueResult(queued: queued, oversized: oversized, succeeded: succeeded)
+    }
+
+    private final class EnqueueEdit {
+        let lane: Lane
+        var window: [HealthIngestQueuedRecord]
+        var windowIndex: [String: Int]
+        var windowChanges = Set<String>()
+        var overflow: [HealthIngestQueuedRecord] = []
+        var overflowIndex: [String: Int] = [:]
+        var segments: [Int: [HealthIngestQueuedRecord]] = [:]
+        var segmentChanges: [Int: Set<String>] = [:]
+        var failed = false
+
+        init(_ lane: Lane) {
+            self.lane = lane
+            window = lane.items
+            windowIndex = Dictionary(uniqueKeysWithValues: window.enumerated().map { (HealthIngestQueue.key($1.record), $0) })
         }
-        if priorityDirty {
-            disk.saveQueue(priority.items, named: priority.files.queueName)
+
+        func append(_ row: HealthIngestQueuedRecord, key: String) {
+            if window.count < HealthIngestQueue.windowCap {
+                windowIndex[key] = window.count
+                windowChanges.insert(key)
+                window.append(row)
+            } else {
+                overflowIndex[key] = overflow.count
+                overflow.append(row)
+            }
         }
-        if regularDirty {
-            disk.saveQueue(regular.items, named: regular.files.queueName)
+    }
+
+    private static func receiptHash(_ record: HealthIngestRecord, canonical: String? = nil) -> String {
+        let payload = canonical ?? HealthIngestCanonicalJSON.string(record.payload)
+        return HealthIngestCanonicalJSON.digest(canonical: record.receiptCanonical(payloadCanonical: payload))
+    }
+
+    private static func shouldReplace(_ old: HealthIngestQueuedRecord, with new: HealthIngestQueuedRecord) -> Bool {
+        guard old.hash != new.hash else { return false }
+        // A tombstone may be rediscovered while waiting for an acknowledgement.
+        // Preserve the original timestamp and retry schedule for the same intent.
+        if let oldTarget = deletionTarget(old.record), let newTarget = deletionTarget(new.record),
+           oldTarget == newTarget
+        {
+            return false
         }
-        if !priorityOverflow.isEmpty {
-            writeSpill(priorityOverflow, lane: priority)
-        }
-        if !regularOverflow.isEmpty {
-            writeSpill(regularOverflow, lane: regular)
-        }
-        return HealthIngestEnqueueResult(queued: queued, oversized: oversized)
+        return true
     }
 
     /// Serialized size is only used to cap a batch, so a cheap estimate is enough.
@@ -918,79 +1054,118 @@ actor HealthIngestQueue {
             + 96
     }
 
-    private func writeSpill(_ rows: [HealthIngestQueuedRecord], lane: Lane) {
-        Self.writeSpill(rows, lane: lane, disk: disk)
+    private static func readSegment(_ id: Int, lane: Lane, disk: HealthIngestDisk) -> [HealthIngestQueuedRecord]? {
+        guard let rows = try? disk.read([HealthIngestQueuedRecord].self, name: lane.files.segmentName(id)) else { return nil }
+        return uniqueRows(rows)
     }
 
-    private static func writeSpill(_ rows: [HealthIngestQueuedRecord], lane: Lane, disk: HealthIngestDisk) {
+    private static func persistWindow(_ items: [HealthIngestQueuedRecord], lane: Lane, disk: HealthIngestDisk) -> Bool {
+        guard lane.needsWindowRewrite || lane.items != items else { return true }
+        guard disk.saveQueue(items, named: lane.files.queueName) else { return false }
+        lane.items = items
+        lane.needsWindowRewrite = false
+        return true
+    }
+
+    private static func writeSpill(_ rows: [HealthIngestQueuedRecord], lane: Lane, disk: HealthIngestDisk) -> Bool {
+        guard !rows.isEmpty else { return true }
+        var manifest = lane.spill
+        var written: [Int] = []
+        func removeUncommitted() {
+            for id in written { disk.deleteSpillSegment(prefix: lane.files.segmentPrefix, id: id) }
+        }
         var start = 0
         while start < rows.count {
             let end = min(start + segmentSize, rows.count)
             let chunk = Array(rows[start ..< end])
-            disk.saveSpillSegment(prefix: lane.files.segmentPrefix, id: lane.spill.nextID, chunk)
-            lane.spill.segments.append(HealthIngestSpillSegment(id: lane.spill.nextID, count: chunk.count))
-            lane.spill.nextID += 1
+            let id = manifest.nextID
+            guard disk.saveSpillSegment(prefix: lane.files.segmentPrefix, id: id, chunk) else {
+                removeUncommitted()
+                return false
+            }
+            written.append(id)
+            manifest.segments.append(HealthIngestSpillSegment(id: id, count: chunk.count))
+            manifest.nextID += 1
             start = end
         }
-        disk.saveSpillManifest(lane.spill, named: lane.files.manifestName)
+        guard disk.saveSpillManifest(manifest, named: lane.files.manifestName) else {
+            removeUncommitted()
+            return false
+        }
+        lane.spill = manifest
+        for (index, row) in rows.enumerated() { lane.index(row, segmentID: written[index / segmentSize]) }
+        return true
     }
 
-    /// Loads the oldest spill segments once the window has drained below half.
-    private func refillWindow(_ lane: Lane) {
-        Self.refillWindow(lane, disk: disk)
-    }
-
-    /// Window first, then the manifest, then the file: a crash leaves a duplicate, not a loss.
+    /// Window first, then the manifest, then the file. The manifest owns the
+    /// staged copies until it commits, and the window cannot send them earlier.
     private static func refillWindow(_ lane: Lane, disk: HealthIngestDisk) {
         while lane.items.count < windowCap / 2, let first = lane.spill.segments.first {
-            let rows = disk.loadSpillSegment(prefix: lane.files.segmentPrefix, id: first.id)
-            for row in rows {
-                lane.items.append(row)
-                lane.windowKeys.insert(key(row.record))
+            guard let stored = readSegment(first.id, lane: lane, disk: disk) else { return }
+            let rows = stored.filter { lane.spillKeys[key($0.record)] == first.id }
+            let window = lane.items + rows
+            var manifest = lane.spill
+            manifest.segments.removeFirst()
+            if lane.needsWindowRewrite || !rows.isEmpty {
+                guard disk.saveQueue(window, named: lane.files.queueName) else { return }
+                lane.needsWindowRewrite = !rows.isEmpty
             }
-            lane.spill.segments.removeFirst()
-            disk.saveQueue(lane.items, named: lane.files.queueName)
-            disk.saveSpillManifest(lane.spill, named: lane.files.manifestName)
+            guard disk.saveSpillManifest(manifest, named: lane.files.manifestName) else { return }
+            lane.spill = manifest
+            lane.items = window
+            lane.needsWindowRewrite = false
+            for row in rows {
+                let rowKey = key(row.record)
+                lane.spillKeys.removeValue(forKey: rowKey)
+                lane.spilledBackfillKeys.remove(rowKey)
+            }
             disk.deleteSpillSegment(prefix: lane.files.segmentPrefix, id: first.id)
         }
     }
 
-    private static func appendPending(_ rows: [HealthIngestQueuedRecord], to lane: Lane, disk: HealthIngestDisk) {
-        guard !rows.isEmpty else { return }
-        var overflow: [HealthIngestQueuedRecord] = []
-        var changed = false
-        for row in rows {
-            let rowKey = key(row.record)
-            if lane.windowKeys.contains(rowKey) { continue }
-            if lane.items.count < windowCap {
-                lane.items.append(row)
-                lane.windowKeys.insert(rowKey)
-                changed = true
-            } else {
-                overflow.append(row)
-            }
-        }
-        if changed {
-            disk.saveQueue(lane.items, named: lane.files.queueName)
-        }
-        if !overflow.isEmpty {
-            writeSpill(overflow, lane: lane, disk: disk)
-        }
-    }
-
-    private static func keys(in lane: Lane, disk: HealthIngestDisk) -> Set<String> {
-        var found = lane.windowKeys
+    private static func removeRows(
+        from lane: Lane,
+        disk: HealthIngestDisk,
+        where shouldRemove: (HealthIngestQueuedRecord) -> Bool
+    ) -> Bool {
+        guard persistWindow(lane.items.filter { !shouldRemove($0) }, lane: lane, disk: disk) else { return false }
+        var manifest = lane.spill
+        manifest.segments = []
+        var empty: [Int] = []
         for segment in lane.spill.segments {
-            for row in disk.loadSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id) {
-                found.insert(key(row.record))
+            guard let rows = readSegment(segment.id, lane: lane, disk: disk) else { return false }
+            let remaining = rows.filter { !shouldRemove($0) }
+            if remaining.count != rows.count {
+                guard disk.saveSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id, remaining) else { return false }
+                for row in rows where shouldRemove(row) {
+                    let rowKey = key(row.record)
+                    if lane.spillKeys[rowKey] == segment.id {
+                        lane.spillKeys.removeValue(forKey: rowKey)
+                        lane.spilledBackfillKeys.remove(rowKey)
+                    }
+                }
+            }
+            if remaining.isEmpty {
+                empty.append(segment.id)
+            } else {
+                manifest.segments.append(HealthIngestSpillSegment(id: segment.id, count: remaining.count))
             }
         }
-        return found
+        // The contents already committed. Old counts and empty segments remain
+        // safe if manifest cleanup fails; the next refill/migration may retry it.
+        if manifest != lane.spill, disk.saveSpillManifest(manifest, named: lane.files.manifestName) {
+            lane.spill = manifest
+            for id in empty { disk.deleteSpillSegment(prefix: lane.files.segmentPrefix, id: id) }
+        }
+        return true
     }
 
     /// Priority lane first, then the HealthKit lane. One batch can hold both when the
     /// priority rows do not fill it. Ids are unchanged.
     func nextBatch(limit: Int, maxBytes: Int) -> [HealthIngestRecord] {
+        guard limit > 0, prepareLanes() else { return [] }
+        Self.refillWindow(priority, disk: disk)
+        Self.refillWindow(regular, disk: disk)
         let now = Date()
         var batch: [HealthIngestRecord] = []
         var bytes = 0
@@ -1024,7 +1199,7 @@ actor HealthIngestQueue {
     func regularDepth() -> Int { regular.count }
 
     /// HealthKit history rows inside `regularDepth`. Incremental Health rows are the rest.
-    func backfillDepth() -> Int { max(0, backfillWaiting) }
+    func backfillDepth() -> Int { regular.backfillCount }
 
     /// HealthKit rows held in memory. Never above `windowCap` after init or an enqueue.
     func windowCount() -> Int { regular.items.count }
@@ -1068,55 +1243,32 @@ actor HealthIngestQueue {
     /// after a payload or server-contract fix.
     func forgetRejectedReceipts() {
         let remaining = receipts.filter { $0.state != .rejected }
+        guard disk.saveReceipts(remaining) else { return }
         receipts = remaining
         rebuildReceiptIndex()
-        disk.saveReceipts(receipts)
     }
 
     func dropTypes(_ types: Set<String>) {
+        guard prepareLanes() else { return }
         for lane in [priority, regular] {
-            if lane === regular {
-                noteBackfillChange(-lane.items.reduce(0) { $0 + ($1.fromBackfill && types.contains($1.record.type) ? 1 : 0) })
-            }
-            lane.items.removeAll { types.contains($0.record.type) }
-            lane.windowKeys = Set(lane.items.map { Self.key($0.record) })
-            disk.saveQueue(lane.items, named: lane.files.queueName)
-            var kept: [HealthIngestSpillSegment] = []
-            for segment in lane.spill.segments {
-                let rows = disk.loadSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id)
-                if lane === regular {
-                    let dropped = rows.reduce(0) { $0 + ($1.fromBackfill && types.contains($1.record.type) ? 1 : 0) }
-                    noteBackfillChange(-dropped)
-                }
-                let remaining = rows.filter { !types.contains($0.record.type) }
-                if remaining.isEmpty {
-                    disk.deleteSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id)
-                } else {
-                    if remaining.count != rows.count {
-                        disk.saveSpillSegment(prefix: lane.files.segmentPrefix, id: segment.id, remaining)
-                    }
-                    kept.append(HealthIngestSpillSegment(id: segment.id, count: remaining.count))
-                }
-            }
-            lane.spill.segments = kept
-            disk.saveSpillManifest(lane.spill, named: lane.files.manifestName)
-            refillWindow(lane)
+            _ = Self.removeRows(from: lane, disk: disk) { types.contains($0.record.type) }
+            Self.refillWindow(lane, disk: disk)
         }
+        disk.saveBackfillWaiting(regular.backfillCount)
     }
 
     /// Remember ids the server accepted so a later disappearance can become a deletion.
-    func noteUploaded(_ records: [HealthIngestRecord]) {
-        let tracked: Set<String> = [
-            HealthIngestType.glucose,
-            HealthIngestType.carbs,
-            HealthIngestType.bolus,
-            HealthIngestType.smb,
-            HealthIngestType.tempBasal,
-            HealthIngestType.pumpEvent
-        ]
-        let relevant = records.filter { tracked.contains($0.type) }
-        guard !relevant.isEmpty else { return }
-        var stored = disk.loadUploadedIDs()
+    @discardableResult
+    func noteUploaded(_ records: [HealthIngestRecord]) -> Bool {
+        let relevant = records.filter { Self.uploadedTypes.contains($0.type) }
+        guard !relevant.isEmpty else { return true }
+        let existing: [String: [String]]?
+        do {
+            existing = try disk.read([String: [String]].self, name: "uploaded-ids.json")
+        } catch {
+            return false
+        }
+        var stored = existing ?? [:]
         var known: [String: Set<String>] = [:]
         var changed = false
         for record in relevant {
@@ -1126,105 +1278,160 @@ actor HealthIngestQueue {
                 changed = true
             }
         }
-        if changed { disk.saveUploadedIDs(stored) }
+        return !changed || disk.saveUploadedIDs(stored)
+    }
+
+    private static let uploadedTypes: Set<String> = [
+        HealthIngestType.glucose,
+        HealthIngestType.carbs,
+        HealthIngestType.bolus,
+        HealthIngestType.smb,
+        HealthIngestType.tempBasal,
+        HealthIngestType.pumpEvent
+    ]
+
+    private struct DeletionTarget: Equatable {
+        let type: String
+        let id: String
+        let reason: HealthIngestJSON?
+    }
+
+    private static func deletionTarget(_ record: HealthIngestRecord) -> DeletionTarget? {
+        guard record.type == HealthIngestType.deletion,
+              case let .object(fields) = record.payload,
+              case let .string(type)? = fields["targetType"],
+              case let .string(id)? = fields["targetId"]
+        else { return nil }
+        return DeletionTarget(type: type, id: id, reason: fields["reason"])
+    }
+
+    /// Removes queued copies of rows an explicit deletion replaces. The tombstone
+    /// is queued by the caller. A failed write leaves those copies in place.
+    func discardSuperseded(by tombstones: [HealthIngestRecord]) -> Bool {
+        guard prepareLanes() else { return false }
+        let targets = Set(tombstones.compactMap { record -> String? in
+            guard let target = Self.deletionTarget(record) else { return nil }
+            return Self.key(type: target.type, id: target.id)
+        })
+        guard !targets.isEmpty else { return true }
+        let drop: (HealthIngestQueuedRecord) -> Bool = { targets.contains(Self.key($0.record)) }
+        guard Self.removeRows(from: priority, disk: disk, where: drop),
+              Self.removeRows(from: regular, disk: disk, where: drop)
+        else { return false }
+        disk.saveBackfillWaiting(regular.backfillCount)
+        return true
     }
 
     func hasReady() -> Bool {
+        guard prepareLanes() else { return false }
+        Self.refillWindow(priority, disk: disk)
+        Self.refillWindow(regular, disk: disk)
         let now = Date()
         return priority.items.contains { $0.notBefore <= now } || regular.items.contains { $0.notBefore <= now }
     }
 
     /// Accepted and duplicate are done. A rejection is retried a few times, then dropped
-    /// so a bad record cannot be resent forever. A timeout keeps the records and resends
-    /// the same ids.
+    /// except for deletion intents, which need acknowledgement. A stale acknowledgement
+    /// never removes or postpones a newer payload queued while the send was in flight.
     func resolve(
         batch: [HealthIngestRecord],
         acks: [HealthIngestAck],
         transportFailed: Bool,
         now: Date = Date()
     ) -> String? {
-        let keys = batch.map { Self.key($0) }
-        if transportFailed {
-            let delay = HealthIngestBackoff.delay(afterFailures: bumpFailures(keys))
-            postpone(keys, until: now.addingTimeInterval(delay))
-            saveLanes()
-            return nil
+        guard prepareLanes() else { return nil }
+        let sent = Dictionary(batch.map { (Self.key($0), $0) }, uniquingKeysWith: { _, latest in latest })
+        let byKey = Dictionary(
+            acks.map { (Self.key(type: $0.type, id: $0.id), $0) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        func sentVersion(of row: HealthIngestQueuedRecord) -> HealthIngestRecord? {
+            guard let record = sent[Self.key(row.record)],
+                  row.record == record || Self.receiptHash(row.record) == Self.receiptHash(record)
+            else { return nil }
+            return record
         }
-
-        var byKey: [String: HealthIngestAck] = [:]
-        for ack in acks { byKey[Self.key(type: ack.type, id: ack.id)] = ack }
-
+        let transportDelay = transportFailed
+            ? HealthIngestBackoff.delay(
+                afterFailures: (priority.items + regular.items).lazy.filter { sentVersion(of: $0) != nil }
+                    .map(\.failures).max().map { $0 + 1 } ?? 1
+            )
+            : 0
+        let oldReceipts = receipts
+        let uploaded = batch.filter {
+            guard !transportFailed, let status = byKey[Self.key($0)]?.status else { return false }
+            return status == .accepted || status == .duplicate
+        }
+        let wroteUploadedIDs = noteUploaded(uploaded)
         var lastReject: String?
-        var remove: Set<String> = []
-        var accepted: [HealthIngestRecord] = []
-        var postponeKeys: [String] = []
-        for record in batch {
-            let key = Self.key(record)
-            guard let located = locate(key) else { continue }
-            guard let ack = byKey[key] else {
-                postponeKeys.append(key)
-                continue
+        func retry(_ row: inout HealthIngestQueuedRecord, after delay: TimeInterval) {
+            row.notBefore = now.addingTimeInterval(delay)
+        }
+        func resolveRow(_ stored: HealthIngestQueuedRecord) -> HealthIngestQueuedRecord? {
+            guard sentVersion(of: stored) != nil else { return stored }
+            var row = stored
+            if transportFailed {
+                row.failures += 1
+                retry(&row, after: transportDelay)
+                return row
             }
+            let key = Self.key(row.record)
+            guard let ack = byKey[key] else {
+                retry(&row, after: HealthIngestBackoff.delay(afterFailures: 1))
+                return row
+            }
+
             switch ack.status {
             case .accepted,
                  .duplicate:
-                remove.insert(key)
-                accepted.append(record)
-                remember(key: key, hash: located.lane.items[located.index].hash, state: .accepted, at: now)
+                if !wroteUploadedIDs, Self.uploadedTypes.contains(row.record.type) {
+                    retry(&row, after: HealthIngestBackoff.delay(afterFailures: 1))
+                    return row
+                }
+                remember(key: key, hash: row.hash, state: .accepted, at: now)
+                return nil
             case .rejected:
                 let reason = ack.reason ?? "rejected"
                 let message = ack.message?.trimmingCharacters(in: .whitespacesAndNewlines)
                 let detail = (message?.isEmpty == false) ? message! : reason
                 lastReject = "\(ack.type) \(ack.id): \(detail)"
-                located.lane.items[located.index].failures += 1
+                row.failures += 1
                 recordRejection(type: ack.type, reason: reason, message: detail, at: now)
-                if located.lane.items[located.index].failures >= 3 {
-                    remove.insert(key)
-                    remember(key: key, hash: located.lane.items[located.index].hash, state: .rejected, at: now)
-                } else {
-                    postponeKeys.append(key)
+                if row.failures >= 3, row.record.type != HealthIngestType.deletion {
+                    remember(key: key, hash: row.hash, state: .rejected, at: now)
+                    return nil
                 }
+                retry(&row, after: HealthIngestBackoff.delay(
+                    afterFailures: row.record.type == HealthIngestType.deletion ? row.failures : 1
+                ))
+                return row
             }
         }
-        if !postponeKeys.isEmpty {
-            postpone(postponeKeys, until: now.addingTimeInterval(HealthIngestBackoff.delay(afterFailures: 1)))
-        }
-        if !remove.isEmpty {
-            let droppedBackfill = regular.items
-                .reduce(0) { $0 + ($1.fromBackfill && remove.contains(Self.key($1.record)) ? 1 : 0) }
-            noteBackfillChange(-droppedBackfill)
+        let nextPriority = priority.items.compactMap(resolveRow)
+        let nextRegular = regular.items.compactMap(resolveRow)
+        // A crash before removing a pending row can resend it. A crash after
+        // removing it must still find its receipt (notably for tombstone retries).
+        if receipts != oldReceipts, !disk.saveReceipts(receipts) {
+            receipts = oldReceipts
+            rebuildReceiptIndex()
             for lane in [priority, regular] {
-                lane.items.removeAll { remove.contains(Self.key($0.record)) }
-                lane.windowKeys.subtract(remove)
+                let retrying = lane.items.map { stored in
+                    var row = stored
+                    if sentVersion(of: row) != nil {
+                        retry(&row, after: HealthIngestBackoff.delay(afterFailures: 1))
+                    }
+                    return row
+                }
+                _ = Self.persistWindow(retrying, lane: lane, disk: disk)
             }
+            return lastReject
         }
-        if !accepted.isEmpty {
-            noteUploaded(accepted)
-        }
-        saveLanes()
-        disk.saveReceipts(receipts)
-        refillWindow(priority)
-        refillWindow(regular)
+        _ = Self.persistWindow(nextPriority, lane: priority, disk: disk)
+        _ = Self.persistWindow(nextRegular, lane: regular, disk: disk)
+        Self.refillWindow(priority, disk: disk)
+        Self.refillWindow(regular, disk: disk)
+        disk.saveBackfillWaiting(regular.backfillCount)
         return lastReject
-    }
-
-    private func saveLanes() {
-        disk.saveQueue(priority.items, named: priority.files.queueName)
-        disk.saveQueue(regular.items, named: regular.files.queueName)
-    }
-
-    private func locate(_ key: String) -> (lane: Lane, index: Int)? {
-        if priority.windowKeys.contains(key),
-           let index = priority.items.firstIndex(where: { Self.key($0.record) == key })
-        {
-            return (priority, index)
-        }
-        if regular.windowKeys.contains(key),
-           let index = regular.items.firstIndex(where: { Self.key($0.record) == key })
-        {
-            return (regular, index)
-        }
-        return nil
     }
 
     private static func key(_ record: HealthIngestRecord) -> String {
@@ -1237,27 +1444,6 @@ actor HealthIngestQueue {
 
     private static func isSnapshot(_ type: String) -> Bool {
         HealthIngestType.contentAddressed.contains(type)
-    }
-
-    private func bumpFailures(_ keys: [String]) -> Int {
-        let keySet = Set(keys)
-        var maxFailures = 1
-        for lane in [priority, regular] {
-            for index in lane.items.indices where keySet.contains(Self.key(lane.items[index].record)) {
-                lane.items[index].failures += 1
-                maxFailures = max(maxFailures, lane.items[index].failures)
-            }
-        }
-        return maxFailures
-    }
-
-    private func postpone(_ keys: [String], until date: Date) {
-        let keySet = Set(keys)
-        for lane in [priority, regular] {
-            for index in lane.items.indices where keySet.contains(Self.key(lane.items[index].record)) {
-                lane.items[index].notBefore = date
-            }
-        }
     }
 
     private func remember(key: String, hash: String, state: HealthIngestReceipt.State, at: Date) {

@@ -869,6 +869,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
                     return
                 }
 
+                let ingestTarget = HealthIngestDiabetesAdapter.glucoseTarget(glucoseToDelete, settings: self.settingsManager.settings)
                 // Create a new DeletedGlucoseStored object and copy the properties
                 if let date = glucoseToDelete.date {
                     let deletedEntry = DeletedGlucoseStored(context: context)
@@ -881,6 +882,7 @@ final class BaseGlucoseStorage: GlucoseStorage, Injectable {
 
                 guard context.hasChanges else { return }
                 try context.save()
+                if let ingestTarget { HealthIngestDeletionOutbox.note([ingestTarget]) }
                 debug(.storage, "Deleted glucose entry")
             } catch {
                 warning(.storage, "Deleting glucose entry failed", error: error)

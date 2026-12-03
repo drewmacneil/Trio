@@ -38,6 +38,40 @@ enum HealthIngestBackfillErrorCode {
     static let timedOut = 1_001
 }
 
+enum HealthIngestReadMode: String, Codable {
+    case incremental
+    case backfill
+}
+
+/// Keep the predicate unchanged while reusing an anchor. The date cursor is
+/// advanced only after this entire half-open interval has been exhausted.
+struct HealthIngestBackfillChunkCursor: Codable, Equatable {
+    // The disk's ISO8601 dates have millisecond precision. An anchor must
+    // retain the exact predicate, even if the device restarts within a chunk.
+    var endSeconds: TimeInterval
+    var finishesType: Bool
+    var anchor: Data?
+
+    var end: Date { Date(timeIntervalSinceReferenceDate: endSeconds) }
+}
+
+struct HealthIngestReadRetry: Codable, Equatable {
+    var consecutiveFailures: Int
+    var notBefore: Date?
+
+    static func failed(after previous: Int, at: Date, locked: Bool) -> Self {
+        let failures = min(max(previous, 0), 30) + 1
+        return Self(
+            consecutiveFailures: failures,
+            notBefore: locked ? nil : at.addingTimeInterval(HealthIngestBackoff.delay(afterFailures: failures))
+        )
+    }
+
+    static func isReady(_ notBefore: Date?, at: Date) -> Bool {
+        notBefore.map { $0 <= at } ?? true
+    }
+}
+
 /// One HealthKit type's backfill cursor. A finished type keeps its cursor and sets
 /// `completed`, so it is not the same as a type whose cursor is still moving.
 /// `windowStart` is the earliest start this type was asked to cover.
@@ -58,11 +92,27 @@ struct HealthIngestTypeBackfillState: Codable, Equatable {
     var consecutiveSuccesses: Int? = nil
     /// Failed reads in a row. Nil is zero. A successful page clears it.
     var consecutiveFailures: Int? = nil
+    var notBefore: Date? = nil
+    var activeChunk: HealthIngestBackfillChunkCursor? = nil
+    var cursorSeconds: TimeInterval? = nil
+
+    var exactCursor: Date? { cursorSeconds.map(Date.init(timeIntervalSinceReferenceDate:)) ?? cursor }
+}
+
+struct HealthIngestIncrementalReadState: Codable, Equatable {
+    /// Keep a failed bootstrap's original start until it establishes an anchor.
+    var startSeconds: TimeInterval? = nil
+    var retry: HealthIngestReadRetry? = nil
+    /// Last incremental failure. Nil after a page is saved. Shown with the backfill code.
+    var lastErrorCode: Int? = nil
 }
 
 struct HealthIngestBackfillStateFile: Codable, Equatable {
     var version: Int
     var types: [String: HealthIngestTypeBackfillState]
+    var incremental: [String: HealthIngestIncrementalReadState]? = nil
+    /// Keep window bounds and their cursors in the same atomic write.
+    var untilSeconds: [String: TimeInterval]? = nil
 }
 
 /// Version 1 is the cursors file alone: a missing cursor meant the type was finished,
@@ -285,7 +335,7 @@ enum HealthIngestBackfillWindow {
             )
         }
         let covered = state.readThroughNow == true ? nil : state.coveredUntil
-        let pending = state.completed ? nil : state.cursor
+        let pending = state.completed ? nil : state.exactCursor
         var cursor = pending ?? since
         // Samples from this window's start up to the cursor were already read.
         // An earlier `since` before that start is a real gap and is read from there.
@@ -295,7 +345,7 @@ enum HealthIngestBackfillWindow {
                 cursor = since
             }
         }
-        if let covered, cursor < covered {
+        if pending == nil, let covered, cursor < covered {
             let start = state.windowStart ?? covered
             if since >= start {
                 cursor = covered
@@ -440,26 +490,28 @@ struct HealthIngestBackfillKind: Equatable {
 
 /// Reads HealthKit samples for the uploader. Tests substitute a scripted implementation.
 protocol HealthIngestHealthKitQuerying: AnyObject {
-    func samples(
-        type: HKSampleType,
-        predicate: NSPredicate,
-        limit: Int,
-        timeout: TimeInterval
-    ) async throws -> [HKSample]
-
-    func anchored(
+    func anchoredPage(
         type: HKSampleType,
         predicate: NSPredicate?,
         anchor: HKQueryAnchor?,
         limit: Int,
         timeout: TimeInterval
-    ) async throws -> (samples: [HKSample], anchor: HKQueryAnchor?)
+    ) async throws -> HealthIngestAnchoredPage
+}
+
+struct HealthIngestAnchoredPage {
+    var samples: [HKSample]
+    var anchor: HKQueryAnchor?
+    var deletedCount: Int
+
+    var isEmpty: Bool { samples.isEmpty && deletedCount == 0 }
 }
 
 enum HealthIngestProtectedData {
     /// `HKErrorDatabaseInaccessible`. The app's own `HKError` enum hides HealthKit's type,
     /// so the code is named here. Apple assigns it 6.
     static let databaseInaccessibleCode = 6
+    static let errorDomain = HKErrorDomain
 
     /// The device is locked, so this page was not read.
     static func isDatabaseInaccessible(_ error: Error) -> Bool {
@@ -513,13 +565,16 @@ final class HealthIngestHealthKitReader {
     private var observers: [HKObserverQuery] = []
     private var anchors: [String: HKQueryAnchor] = [:]
     private var states: [String: HealthIngestTypeBackfillState] = [:]
+    private var incrementalStates: [String: HealthIngestIncrementalReadState] = [:]
+    private var windowGeneration: [String: UUID] = [:]
     /// Exclusive end for a gap backfill. Nil reads through now.
     private var untils: [String: Date] = [:]
     private var loaded = false
     /// Nil follows the device lock. Tests set this so a locked read can be simulated.
     var protectedDataOverride: Bool?
-    /// Nil uses the clock. Tests pin the migration's "now".
+    /// Nil uses the clock. Tests pin the reader's "now".
     var backfillStateNow: Date?
+    private var now: Date { backfillStateNow ?? Date() }
 
     init(store: HKHealthStore, disk: HealthIngestDisk, queries: HealthIngestHealthKitQuerying? = nil) {
         self.store = store
@@ -588,6 +643,12 @@ final class HealthIngestHealthKitReader {
             guard let read = HealthIngestBackfillWindow.read(for: state, since: since, until: until) else {
                 continue
             }
+            if !state.completed, state.exactCursor == read.cursor, state.windowStart == read.windowStart,
+               untils[kind.recordType] == read.until
+            {
+                continue
+            }
+            windowGeneration[kind.recordType] = UUID()
             states[kind.recordType] = HealthIngestTypeBackfillState(
                 cursor: read.cursor,
                 lastPageSize: nil,
@@ -598,12 +659,12 @@ final class HealthIngestHealthKitReader {
                 readThroughNow: read.readThroughNow,
                 chunkSeconds: state.chunkSeconds,
                 consecutiveSuccesses: state.consecutiveSuccesses,
-                consecutiveFailures: nil
+                cursorSeconds: read.cursor.timeIntervalSinceReferenceDate
             )
             untils[kind.recordType] = read.until
         }
+        persistLocked()
         lock.unlock()
-        persist()
     }
 
     func resetBackfillCursors() {
@@ -611,8 +672,27 @@ final class HealthIngestHealthKitReader {
         lock.lock()
         states.removeAll()
         untils.removeAll()
+        windowGeneration.removeAll()
+        persistLocked()
         lock.unlock()
-        persist()
+    }
+
+    /// Manual sync or a protected-data unlock may retry without waiting for the
+    /// scheduled time. Keep the failure streak until that type and mode succeeds.
+    func retryHealthKitReadsNow() {
+        loadIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        var changed = false
+        for key in Array(states.keys) where states[key]?.notBefore != nil {
+            states[key]?.notBefore = nil
+            changed = true
+        }
+        for key in Array(incrementalStates.keys) where incrementalStates[key]?.retry?.notBefore != nil {
+            incrementalStates[key]?.retry?.notBefore = nil
+            changed = true
+        }
+        if changed { persistLocked() }
     }
 
     func hasPendingBackfill(preferences: HealthIngestPreferences) -> Bool {
@@ -626,7 +706,7 @@ final class HealthIngestHealthKitReader {
 
     /// Receives one page of mapped records. The reader never accumulates pages, so at most
     /// one page of `HKSample`s and records is alive at a time.
-    typealias PageSink = ([HealthIngestRecord]) async -> Void
+    typealias PageSink = ([HealthIngestRecord]) async -> Bool
 
     /// Anchored reads, `pageLimit` samples per query and at most `maxPagesPerKind` queries per
     /// type per call. Remaining samples are picked up by the next call because the anchor only
@@ -636,7 +716,7 @@ final class HealthIngestHealthKitReader {
         preferences: HealthIngestPreferences,
         pageLimit: Int,
         maxPagesPerKind: Int,
-        sink: PageSink
+        durableSink: PageSink
     ) async -> [HealthIngestFailure] {
         guard HKHealthStore.isHealthDataAvailable() else { return [] }
         if await deviceCanReadProtectedData() == false {
@@ -646,7 +726,7 @@ final class HealthIngestHealthKitReader {
         var errors: [HealthIngestFailure] = []
         for kind in Self.readTypes() where preferences.isOn(kind.category) {
             if Task.isCancelled { break }
-            let pageErrors = await anchoredPages(kind: kind, limit: pageLimit, maxPages: maxPagesPerKind, sink: sink)
+            let pageErrors = await anchoredPages(kind: kind, limit: pageLimit, maxPages: maxPagesPerKind, sink: durableSink)
             errors.append(contentsOf: pageErrors)
             if pageErrors.contains(where: { $0.kind == .paused }) {
                 return errors
@@ -664,7 +744,7 @@ final class HealthIngestHealthKitReader {
         preferences: HealthIngestPreferences,
         pageLimit: Int,
         maxPages: Int,
-        sink: PageSink
+        durableSink: PageSink
     ) async -> [HealthIngestFailure] {
         guard HKHealthStore.isHealthDataAvailable() else { return [] }
         if await deviceCanReadProtectedData() == false {
@@ -676,7 +756,7 @@ final class HealthIngestHealthKitReader {
         var pages = 0
         while pages < maxPages, !Task.isCancelled {
             guard let kind = nextBackfillKind(preferences: preferences, skipping: skipping) else { break }
-            if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: sink) {
+            if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: durableSink) {
                 errors.append(failure)
                 if failure.kind == .paused {
                     return errors
@@ -692,192 +772,228 @@ final class HealthIngestHealthKitReader {
 
     /// Oldest pending cursor first. Ties keep `readTypes` order.
     private func nextBackfillKind(preferences: HealthIngestPreferences, skipping: Set<String>) -> SampleKind? {
-        let kinds = Self.readTypes().enumerated().filter { _, kind in
-            preferences.isOn(kind.category)
-                && !skipping.contains(kind.recordType)
-                && cursor(for: kind.recordType) != nil
-        }
-        return kinds.min { lhs, rhs in
-            let left = cursor(for: lhs.element.recordType) ?? .distantFuture
-            let right = cursor(for: rhs.element.recordType) ?? .distantFuture
-            if left != right { return left < right }
-            return lhs.offset < rhs.offset
-        }?.element
+        lock.lock()
+        defer { lock.unlock() }
+        let at = now
+        return Self.readTypes().compactMap { kind -> (SampleKind, Date)? in
+            guard preferences.isOn(kind.category), !skipping.contains(kind.recordType),
+                  let cursor = pendingCursor(kind.recordType),
+                  HealthIngestReadRetry.isReady(states[kind.recordType]?.notBefore, at: at)
+            else { return nil }
+            return (kind, cursor)
+        }.min { $0.1 < $1.1 }?.0
     }
 
     private func anchoredPages(kind: SampleKind, limit: Int, maxPages: Int, sink: PageSink) async -> [HealthIngestFailure] {
+        guard maxPages > 0, let start = incrementalStart(for: kind.recordType) else { return [] }
+        let timeout = Self.timeout(for: kind.recordType)
         var pages = 0
         while pages < maxPages, !Task.isCancelled {
             let existing = anchor(for: kind.recordType)
-            let predicate: NSPredicate? = existing == nil
-                ? HKQuery.predicateForSamples(withStart: Date().addingTimeInterval(-24 * 3600), end: nil, options: .strictStartDate)
-                : nil
+            // Once bootstrapped, keep the existing unbounded incremental
+            // feed so newly added samples with older dates are still read.
+            let queryStart = existing == nil ? start.date : nil
+            let predicate = queryStart.map {
+                HKQuery.predicateForSamples(withStart: $0, end: nil, options: .strictStartDate)
+            }
+            let window = ReadWindow(start: queryStart, end: nil, timeout: timeout, chunk: nil)
             do {
-                let page = try await queries.anchored(
+                let page = try await queries.anchoredPage(
                     type: kind.sampleType,
                     predicate: predicate,
                     anchor: existing,
-                    limit: limit,
-                    timeout: Self.timeout(for: kind.recordType)
+                    limit: max(limit, 1),
+                    timeout: timeout
                 )
-                // The phone may have locked while the query was in flight. An empty success
-                // in that state must not be treated as "caught up", and a new anchor must
-                // not be saved: either one would skip the samples we could not read.
                 if await deviceCanReadProtectedData() == false {
-                    return [Self.pausedFailure()]
+                    throw Self.lockedReadError
                 }
-                let count = page.samples.count
+                if Task.isCancelled { return [] }
+                try validateProgress(page, oldAnchor: existing)
                 let records = autoreleasepool { page.samples.compactMap { Self.map($0, kind: kind) } }
-                if !records.isEmpty { await sink(records) }
-                setAnchor(page.anchor, for: kind.recordType)
-                persist()
-                pages += 1
-                if count < limit { break }
-            } catch {
-                if error is CancellationError || Task.isCancelled { return [] }
-                warning(.healthKit, "Health Ingest \(kind.recordType) query failed", error: error)
-                if HealthIngestProtectedData.isDatabaseInaccessible(error) {
-                    return [Self.pausedFailure()]
+                if !records.isEmpty, await !sink(records) {
+                    return [Self.queueWriteFailure()]
                 }
-                return [Self.readFailure(recordType: kind.recordType, error: error)]
+                saveIncrementalPage(recordType: kind.recordType, anchor: page.anchor)
+                pages += 1
+                if page.isEmpty { break }
+            } catch {
+                if Self.wasCancelled(error) { return [] }
+                return [recordReadError(recordType: kind.recordType, mode: .incremental, error: error, window: window)]
             }
         }
         return []
     }
 
-    /// Returns an error message, or nil when the page was read (or the type had nothing left).
-    /// A page shorter than `limit` is not the end of the type. HealthKit can return fewer
-    /// samples than requested while later samples still match the predicate, and it does
-    /// that without an error. The type is finished only when the query returns no rows
-    /// for the rest of the window, or a sample is at or past the query's end bound.
-    private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> HealthIngestFailure? {
-        guard let cursor = cursor(for: kind.recordType) else { return nil }
-        let until = untilDate(for: kind.recordType)
-        if let until, cursor >= until {
-            savePage(recordType: kind.recordType, cursor: cursor, pageSize: 0, completed: true)
-            return nil
-        }
-        let now = backfillStateNow ?? Date()
-        let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
-        let chunk = currentChunk(for: kind.recordType)
-        let page = HealthIngestBackfillPage.query(
-            cursor: cursor,
-            until: until,
-            now: now,
-            chunk: chunk
+    private struct HistoricalRead {
+        var cursor: Date
+        var end: Date
+        var finishesType: Bool
+        var chunk: TimeInterval
+        var anchor: HKQueryAnchor?
+        var generation: UUID?
+    }
+
+    private func historicalRead(recordType: String) -> HistoricalRead? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let cursor = pendingCursor(recordType), var state = states[recordType] else { return nil }
+        let chunk = HealthIngestBackfillChunk.clamped(
+            state.chunkSeconds,
+            defaultChunk: HealthIngestBackfillRead.spec(for: recordType).chunk
         )
-        if page.emptyFinishesType, let end = page.end, cursor >= end {
-            savePage(recordType: kind.recordType, cursor: cursor, pageSize: 0, completed: true)
+        if let active = state.activeChunk {
+            return HistoricalRead(
+                cursor: cursor,
+                end: active.end,
+                finishesType: active.finishesType,
+                chunk: chunk,
+                anchor: active.anchor.flatMap { try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: $0) },
+                generation: windowGeneration[recordType]
+            )
+        }
+        let bound = untils[recordType] ?? now
+        let end = min(cursor.addingTimeInterval(chunk), bound)
+        if end > cursor {
+            state.cursorSeconds = cursor.timeIntervalSinceReferenceDate
+            state.activeChunk = HealthIngestBackfillChunkCursor(
+                endSeconds: end.timeIntervalSinceReferenceDate,
+                finishesType: end >= bound,
+                anchor: nil
+            )
+            states[recordType] = state
+            persistLocked()
+        }
+        return HistoricalRead(
+            cursor: cursor,
+            end: end,
+            finishesType: end >= bound,
+            chunk: chunk,
+            anchor: nil,
+            generation: windowGeneration[recordType]
+        )
+    }
+
+    /// Short pages, ties in sample timestamps, and deletes do not end a chunk.
+    /// Only an empty anchored page proves the chunk has been read in full.
+    private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> HealthIngestFailure? {
+        guard let read = historicalRead(recordType: kind.recordType) else { return nil }
+        let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
+        if read.cursor >= read.end {
+            saveHistoricalPage(recordType: kind.recordType, read: read, count: 0, continuation: nil)
             return nil
         }
-        let predicate = HKQuery.predicateForSamples(withStart: cursor, end: page.end, options: .strictStartDate)
+        let predicate = HKQuery.predicateForSamples(withStart: read.cursor, end: read.end, options: .strictStartDate)
+        let window = ReadWindow(start: read.cursor, end: read.end, timeout: spec.timeout, chunk: read.chunk)
         do {
-            let samples = try await queries.samples(
+            let page = try await queries.anchoredPage(
                 type: kind.sampleType,
                 predicate: predicate,
-                limit: limit,
+                anchor: read.anchor,
+                limit: max(limit, 1),
                 timeout: spec.timeout
             )
-            // Same rule as the anchored path: do not finish or advance this cursor unless
-            // the page was actually readable. An empty result while locked used to clear it.
             if await deviceCanReadProtectedData() == false {
-                recordReadError(
-                    recordType: kind.recordType,
-                    code: HealthIngestProtectedData.databaseInaccessibleCode,
-                    at: now,
-                    chunkStart: cursor,
-                    chunkEnd: page.end,
-                    timeoutSeconds: spec.timeout,
-                    chunkSpan: chunk,
-                    shrinkChunk: nil
-                )
-                return Self.pausedFailure()
+                throw Self.lockedReadError
             }
-            let kept = samples.filter { sample in
-                guard let until else { return true }
-                return sample.startDate < until
-            }
-            guard let last = kept.last else {
-                if let advance = page.emptyAdvance {
-                    savePage(recordType: kind.recordType, cursor: advance, pageSize: samples.count, completed: false)
-                } else {
-                    savePage(recordType: kind.recordType, cursor: cursor, pageSize: samples.count, completed: true)
-                }
-                return nil
-            }
-            let records = autoreleasepool { kept.compactMap { Self.map($0, kind: kind) } }
-            if !records.isEmpty { await sink(records) }
-            let reachedEnd = until.map { last.startDate >= $0 || kept.count < samples.count } ?? false
-            if reachedEnd {
-                savePage(recordType: kind.recordType, cursor: cursor, pageSize: samples.count, completed: true)
-            } else if last.startDate > cursor || lastPageSize(for: kind.recordType) == nil {
-                // The first page that lands on its own start still moves the cursor onto
-                // that sample. A later page that returns the same instant steps past it.
-                savePage(
-                    recordType: kind.recordType,
-                    cursor: max(last.startDate, cursor),
-                    pageSize: samples.count,
-                    completed: false
+            if Task.isCancelled { return nil }
+            try validateProgress(page, oldAnchor: read.anchor)
+            let continuation: HealthIngestBackfillChunkCursor?
+            if let anchor = page.anchor, !page.isEmpty {
+                let data = try NSKeyedArchiver.archivedData(withRootObject: anchor, requiringSecureCoding: true)
+                continuation = HealthIngestBackfillChunkCursor(
+                    endSeconds: read.end.timeIntervalSinceReferenceDate,
+                    finishesType: read.finishesType,
+                    anchor: data
                 )
             } else {
-                savePage(
-                    recordType: kind.recordType,
-                    cursor: last.startDate.addingTimeInterval(1),
-                    pageSize: samples.count,
-                    completed: false
-                )
+                continuation = nil
             }
+            // Samples exactly on the upper edge belong to the next half-open
+            // window. No source, value, or duration is used to select samples.
+            let records = autoreleasepool {
+                page.samples.compactMap { sample -> HealthIngestRecord? in
+                    guard sample.startDate >= read.cursor, sample.startDate < read.end else { return nil }
+                    return Self.map(sample, kind: kind)
+                }
+            }
+            if !records.isEmpty, await !sink(records) {
+                return Self.queueWriteFailure()
+            }
+            saveHistoricalPage(recordType: kind.recordType, read: read, count: page.samples.count, continuation: continuation)
             return nil
         } catch {
-            // A timeout is a read error even when the surrounding task is also cancelling.
-            // A plain cancellation is the pass stopping, and is not stored.
-            let timedOut = error is HealthIngestQueryTimeout
-            if !timedOut, error is CancellationError || Task.isCancelled { return nil }
-            warning(.healthKit, "Health Ingest \(kind.recordType) backfill failed", error: error)
-            recordReadError(
+            if Self.wasCancelled(error) { return nil }
+            return recordReadError(
                 recordType: kind.recordType,
-                code: Self.errorCode(error),
-                at: now,
-                chunkStart: cursor,
-                chunkEnd: page.end,
-                timeoutSeconds: spec.timeout,
-                chunkSpan: chunk,
-                shrinkChunk: timedOut ? chunk : nil
+                mode: .backfill,
+                error: error,
+                window: window,
+                historical: read
             )
-            if HealthIngestProtectedData.isDatabaseInaccessible(error) {
-                return Self.pausedFailure()
-            }
-            return Self.readFailure(recordType: kind.recordType, error: error)
         }
     }
 
-    private func cursor(for recordType: String) -> Date? {
-        lock.lock()
-        defer { lock.unlock() }
-        return pendingCursor(recordType)
+    private struct ReadWindow {
+        var start: Date?
+        var end: Date?
+        var timeout: TimeInterval
+        var chunk: TimeInterval?
     }
 
-    private func lastPageSize(for recordType: String) -> Int? {
-        lock.lock()
-        defer { lock.unlock() }
-        return states[recordType]?.lastPageSize
+    private static let lockedReadError = NSError(
+        domain: HKErrorDomain,
+        code: HealthIngestProtectedData.databaseInaccessibleCode
+    )
+
+    private static func wasCancelled(_ error: Error) -> Bool {
+        !(error is HealthIngestQueryTimeout) && (error is CancellationError || Task.isCancelled)
+    }
+
+    private static func queueWriteFailure() -> HealthIngestFailure {
+        HealthIngestFailure(kind: .queueOpen, message: "Health Ingest could not save a HealthKit page. It will retry.")
+    }
+
+    private func validateProgress(_ page: HealthIngestAnchoredPage, oldAnchor: HKQueryAnchor?) throws {
+        guard !page.isEmpty else { return }
+        guard let anchor = page.anchor, anchor != oldAnchor else {
+            throw NSError(domain: "HealthIngestHealthKitAnchor", code: 1)
+        }
     }
 
     /// Caller holds `lock`. A completed type keeps its cursor date and is not pending.
     private func pendingCursor(_ recordType: String) -> Date? {
         guard let state = states[recordType], !state.completed else { return nil }
-        return state.cursor
+        return state.exactCursor
     }
 
-    private func savePage(recordType: String, cursor: Date, pageSize: Int, completed: Bool) {
-        let at = backfillStateNow ?? Date()
-        updateState(recordType: recordType) { state in
+    private func saveHistoricalPage(
+        recordType: String,
+        read: HistoricalRead,
+        count: Int,
+        continuation: HealthIngestBackfillChunkCursor?
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        guard windowGeneration[recordType] == read.generation, var state = states[recordType],
+              !state.completed, state.exactCursor == read.cursor
+        else { return }
+        state.lastPageSize = count
+        state.lastErrorCode = nil
+        state.consecutiveFailures = 0
+        state.notBefore = nil
+        state.activeChunk = continuation
+        if continuation == nil {
+            let cursor = max(read.cursor, read.end)
             state.cursor = cursor
-            state.lastPageSize = pageSize
-            state.lastErrorCode = nil
-            state.consecutiveFailures = 0
-            state.completed = completed
-            if !completed, state.readThroughNow != true {
+            state.cursorSeconds = cursor.timeIntervalSinceReferenceDate
+            state.completed = read.finishesType
+            if state.completed {
+                let finished = HealthIngestBackfillWindow.finish(state: state, queryUntil: untils[recordType])
+                state.coveredUntil = finished.coveredUntil
+                state.readThroughNow = finished.readThroughNow
+                untils[recordType] = finished.queryUntil
+            } else if state.readThroughNow != true {
                 state.coveredUntil = max(state.coveredUntil ?? cursor, cursor)
             }
             let spec = HealthIngestBackfillRead.spec(for: recordType)
@@ -894,84 +1010,101 @@ final class HealthIngestHealthKitReader {
                 state.consecutiveSuccesses = grown.successes
             }
         }
-        persist()
-        resolveReadErrors(recordType: recordType, at: at)
+        states[recordType] = state
+        persistLocked()
+        resolveReadErrorsLocked(recordType: recordType, mode: .backfill)
     }
 
-    /// `chunkSpan` is the span this read requested. `shrinkChunk` is that same
-    /// span when a timeout should halve it. Other failures keep the span and still log.
     private func recordReadError(
         recordType: String,
-        code: Int,
-        at: Date,
-        chunkStart: Date,
-        chunkEnd: Date?,
-        timeoutSeconds: TimeInterval,
-        chunkSpan: TimeInterval,
-        shrinkChunk: TimeInterval?
-    ) {
-        updateState(recordType: recordType) { state in
+        mode: HealthIngestReadMode,
+        error: Error,
+        window: ReadWindow,
+        historical: HistoricalRead? = nil
+    ) -> HealthIngestFailure {
+        let at = now
+        let locked = HealthIngestProtectedData.isDatabaseInaccessible(error)
+        let code = Self.errorCode(error)
+        let failure = locked ? Self.pausedFailure() : Self.readFailure(recordType: recordType, error: error)
+        lock.lock()
+        defer { lock.unlock() }
+        switch mode {
+        case .backfill:
+            guard let historical, windowGeneration[recordType] == historical.generation,
+                  var state = states[recordType], !state.completed, state.exactCursor == historical.cursor
+            else { return failure }
+            let retry = HealthIngestReadRetry.failed(after: state.consecutiveFailures ?? 0, at: at, locked: locked)
             state.lastErrorCode = code
-            state.consecutiveFailures = (state.consecutiveFailures ?? 0) + 1
+            state.consecutiveFailures = retry.consecutiveFailures
+            state.notBefore = retry.notBefore
             state.consecutiveSuccesses = 0
-            if let shrinkChunk {
-                let next = HealthIngestBackfillChunk.shrink(shrinkChunk)
+            if error is HealthIngestQueryTimeout, historical.anchor == nil {
+                let next = HealthIngestBackfillChunk.shrink(historical.chunk)
                 let spec = HealthIngestBackfillRead.spec(for: recordType)
                 state.chunkSeconds = next >= spec.chunk ? nil : next
+                state.activeChunk = nil
             }
+            states[recordType] = state
+        case .incremental:
+            var state = incrementalStates[recordType] ?? HealthIngestIncrementalReadState()
+            state.retry = HealthIngestReadRetry.failed(after: state.retry?.consecutiveFailures ?? 0, at: at, locked: locked)
+            state.lastErrorCode = code
+            incrementalStates[recordType] = state
         }
-        persist()
+        persistLocked()
         var log = disk.loadReadErrorLog()
         log.record(
             recordType: recordType,
             code: code,
             at: at,
-            chunkStart: chunkStart,
-            chunkEnd: chunkEnd,
-            timeoutSeconds: timeoutSeconds,
-            chunkSpanSeconds: Int(chunkSpan.rounded())
+            chunkStart: window.start ?? at,
+            chunkEnd: window.end,
+            timeoutSeconds: window.timeout,
+            chunkSpanSeconds: window.chunk.map { Int($0.rounded()) },
+            mode: mode,
+            errorDomain: error is HealthIngestQueryTimeout ? nil : (error as NSError).domain
         )
         disk.saveReadErrorLog(log)
+        return failure
     }
 
-    private func resolveReadErrors(recordType: String, at: Date) {
+    private func resolveReadErrorsLocked(recordType: String, mode: HealthIngestReadMode) {
         var log = disk.loadReadErrorLog()
-        guard log.events.contains(where: { $0.recordType == recordType && $0.resolvedAt == nil }) else { return }
-        log.resolve(recordType: recordType, at: at)
-        disk.saveReadErrorLog(log)
-    }
-
-    private func currentChunk(for recordType: String) -> TimeInterval {
-        let spec = HealthIngestBackfillRead.spec(for: recordType)
-        lock.lock()
-        let stored = states[recordType]?.chunkSeconds
-        lock.unlock()
-        return HealthIngestBackfillChunk.clamped(stored, defaultChunk: spec.chunk)
-    }
-
-    private func updateState(recordType: String, _ body: (inout HealthIngestTypeBackfillState) -> Void) {
-        lock.lock()
-        var state = states[recordType] ?? HealthIngestTypeBackfillState(
-            cursor: nil,
-            lastPageSize: nil,
-            lastErrorCode: nil,
-            completed: false
-        )
-        body(&state)
-        if state.completed {
-            let finished = HealthIngestBackfillWindow.finish(state: state, queryUntil: untils[recordType])
-            state.coveredUntil = finished.coveredUntil
-            state.readThroughNow = finished.readThroughNow
-            untils[recordType] = finished.queryUntil
+        if log.events.contains(where: {
+            $0.recordType == recordType && $0.resolvedAt == nil
+                && ($0.mode == mode || ($0.mode == nil && mode == .backfill))
+        }) {
+            log.resolve(recordType: recordType, mode: mode, at: now)
+            disk.saveReadErrorLog(log)
         }
-        states[recordType] = state
-        lock.unlock()
     }
 
-    private func untilDate(for recordType: String) -> Date? {
+    /// A non-nil selection with a nil date means a legacy unbounded predicate.
+    private struct IncrementalStart {
+        var date: Date?
+    }
+
+    private func incrementalStart(for recordType: String) -> IncrementalStart? {
         lock.lock()
         defer { lock.unlock() }
-        return untils[recordType]
+        var state = incrementalStates[recordType] ?? HealthIngestIncrementalReadState()
+        guard HealthIngestReadRetry.isReady(state.retry?.notBefore, at: now) else { return nil }
+        if state.startSeconds == nil, anchors[recordType] == nil {
+            state.startSeconds = now.addingTimeInterval(-24 * 3600).timeIntervalSinceReferenceDate
+            incrementalStates[recordType] = state
+            persistLocked()
+        }
+        return IncrementalStart(date: state.startSeconds.map(Date.init(timeIntervalSinceReferenceDate:)))
+    }
+
+    private func saveIncrementalPage(recordType: String, anchor: HKQueryAnchor?) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let anchor { anchors[recordType] = anchor }
+        incrementalStates[recordType]?.retry = nil
+        incrementalStates[recordType]?.lastErrorCode = nil
+        persistLocked()
+        resolveReadErrorsLocked(recordType: recordType, mode: .incremental)
     }
 
     func oldestPendingCursor(preferences: HealthIngestPreferences) -> Date? {
@@ -992,17 +1125,23 @@ final class HealthIngestHealthKitReader {
         defer { lock.unlock() }
         return Self.readTypes().compactMap { kind in
             guard preferences.isOn(kind.category) else { return nil }
-            guard let state = states[kind.recordType], !state.completed, let code = state.lastErrorCode else {
-                return nil
+            if let state = states[kind.recordType], !state.completed, let code = state.lastErrorCode {
+                return HealthIngestTypeReadError(
+                    recordType: kind.recordType,
+                    code: code,
+                    consecutiveFailures: state.consecutiveFailures ?? 0,
+                    chunkSeconds: HealthIngestBackfillChunk.clamped(
+                        state.chunkSeconds,
+                        defaultChunk: HealthIngestBackfillRead.spec(for: kind.recordType).chunk
+                    )
+                )
             }
+            guard let code = incrementalStates[kind.recordType]?.lastErrorCode else { return nil }
             return HealthIngestTypeReadError(
                 recordType: kind.recordType,
                 code: code,
-                consecutiveFailures: state.consecutiveFailures ?? 0,
-                chunkSeconds: HealthIngestBackfillChunk.clamped(
-                    state.chunkSeconds,
-                    defaultChunk: HealthIngestBackfillRead.spec(for: kind.recordType).chunk
-                )
+                consecutiveFailures: incrementalStates[kind.recordType]?.retry?.consecutiveFailures ?? 0,
+                chunkSeconds: HealthIngestBackfillRead.spec(for: kind.recordType).chunk
             )
         }
     }
@@ -1040,14 +1179,15 @@ final class HealthIngestHealthKitReader {
 
     private func loadIfNeeded() {
         lock.lock()
+        defer { lock.unlock() }
         if loaded {
-            lock.unlock()
             return
         }
         loaded = true
         let legacyCursors = disk.loadCursors()
         let storedState = disk.loadBackfillState()
-        untils = disk.loadBackfillUntils()
+        untils = storedState?.untilSeconds?.mapValues(Date.init(timeIntervalSinceReferenceDate:)) ?? disk.loadBackfillUntils()
+        incrementalStates = storedState?.incremental ?? [:]
         for (key, data) in disk.loadAnchors() {
             if let anchor = try? NSKeyedUnarchiver.unarchivedObject(ofClass: HKQueryAnchor.self, from: data) {
                 anchors[key] = anchor
@@ -1055,7 +1195,6 @@ final class HealthIngestHealthKitReader {
         }
         if let storedState, storedState.version >= HealthIngestBackfillStateMigration.currentVersion {
             states = storedState.types
-            lock.unlock()
             return
         }
         let horizon = disk.loadHorizon()
@@ -1071,7 +1210,7 @@ final class HealthIngestHealthKitReader {
                 readTypes: Self.readTypes().map(\.recordType),
                 progress: disk.loadBackfillProgress(),
                 horizonDays: horizonDays,
-                now: backfillStateNow ?? Date(),
+                now: now,
                 untils: untils,
                 historicalUntil: disk.loadHistoricalUntil(),
                 storedVersion: storedState?.version,
@@ -1080,17 +1219,15 @@ final class HealthIngestHealthKitReader {
         )
         states = output.types
         untils = output.untils
-        lock.unlock()
-        persist()
+        persistLocked()
     }
 
-    private func persist() {
-        lock.lock()
-        let states = self.states
-        let untils = self.untils
+    /// Keep writes serialized with mutations so an older snapshot cannot overtake
+    /// a reset or a newer checkpoint.
+    private func persistLocked() {
         var pending: [String: Date] = [:]
         for (recordType, state) in states where !state.completed {
-            if let cursor = state.cursor {
+            if let cursor = state.exactCursor {
                 pending[recordType] = cursor
             }
         }
@@ -1100,14 +1237,15 @@ final class HealthIngestHealthKitReader {
                 stored[key] = data
             }
         }
-        lock.unlock()
-        disk.saveCursors(pending)
         disk.saveBackfillState(
             HealthIngestBackfillStateFile(
                 version: HealthIngestBackfillStateMigration.currentVersion,
-                types: states
+                types: states,
+                incremental: incrementalStates,
+                untilSeconds: untils.mapValues(\.timeIntervalSinceReferenceDate)
             )
         )
+        disk.saveCursors(pending)
         disk.saveBackfillUntils(untils)
         disk.saveAnchors(stored)
     }
@@ -1116,13 +1254,6 @@ final class HealthIngestHealthKitReader {
         lock.lock()
         defer { lock.unlock() }
         return anchors[key]
-    }
-
-    private func setAnchor(_ anchor: HKQueryAnchor?, for key: String) {
-        guard let anchor else { return }
-        lock.lock()
-        anchors[key] = anchor
-        lock.unlock()
     }
 
     private struct SampleKind {
@@ -1170,7 +1301,6 @@ final class HealthIngestHealthKitReader {
     }
 
     private static func mapWorkout(_ workout: HKWorkout) -> HealthIngestRecord? {
-        guard workout.endDate >= workout.startDate else { return nil }
         var energy: Double?
         if let type = HKQuantityType.quantityType(forIdentifier: .activeEnergyBurned),
            let sum = workout.statistics(for: type)?.sumQuantity()
@@ -1367,14 +1497,14 @@ private final class HealthIngestHealthStoreQueries: HealthIngestHealthKitQueryin
         self.store = store
     }
 
-    func anchored(
+    func anchoredPage(
         type: HKSampleType,
         predicate: NSPredicate?,
         anchor: HKQueryAnchor?,
         limit: Int,
         timeout: TimeInterval
-    ) async throws -> (samples: [HKSample], anchor: HKQueryAnchor?) {
-        let gate = HealthKitQueryGate<(samples: [HKSample], anchor: HKQueryAnchor?)>(store: store)
+    ) async throws -> HealthIngestAnchoredPage {
+        let gate = HealthKitQueryGate<HealthIngestAnchoredPage>(store: store)
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
                 gate.setContinuation(continuation)
@@ -1383,11 +1513,13 @@ private final class HealthIngestHealthStoreQueries: HealthIngestHealthKitQueryin
                     predicate: predicate,
                     anchor: anchor,
                     limit: max(limit, 1)
-                ) { _, samples, _, newAnchor, error in
+                ) { _, samples, deleted, newAnchor, error in
                     if let error {
                         gate.finish(.failure(error))
                     } else {
-                        gate.finish(.success((samples ?? [], newAnchor)))
+                        gate.finish(.success(
+                            HealthIngestAnchoredPage(samples: samples ?? [], anchor: newAnchor, deletedCount: deleted?.count ?? 0)
+                        ))
                     }
                 }
                 gate.attach(query)
@@ -1398,39 +1530,7 @@ private final class HealthIngestHealthStoreQueries: HealthIngestHealthKitQueryin
         }
     }
 
-    func samples(
-        type: HKSampleType,
-        predicate: NSPredicate,
-        limit: Int,
-        timeout: TimeInterval
-    ) async throws -> [HKSample] {
-        let gate = HealthKitQueryGate<[HKSample]>(store: store)
-        return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { continuation in
-                gate.setContinuation(continuation)
-                let sort = NSSortDescriptor(key: HKSampleSortIdentifierStartDate, ascending: true)
-                let query = HKSampleQuery(
-                    sampleType: type,
-                    predicate: predicate,
-                    limit: limit,
-                    sortDescriptors: [sort]
-                ) { _, samples, error in
-                    if let error {
-                        gate.finish(.failure(error))
-                    } else {
-                        gate.finish(.success(samples ?? []))
-                    }
-                }
-                gate.attach(query)
-                gate.startTimeout(seconds: timeout)
-            }
-        } onCancel: {
-            gate.cancel()
-        }
-    }
 }
-
-
 
 /// Builds HealthKit ingest payloads using the server contract field names.
 /// Values are sent as stored; only non-finite numbers are dropped, because JSON cannot represent them.
@@ -1598,12 +1698,13 @@ private final class HealthKitQueryGate<Value>: @unchecked Sendable {
         lock.lock()
         if finished {
             lock.unlock()
-            store.stop(query)
             return
         }
         self.query = query
-        lock.unlock()
+        // HealthKit executes asynchronously. Serialize the submission with
+        // cancellation so stop cannot happen before execute.
         store.execute(query)
+        lock.unlock()
     }
 
     func startTimeout(seconds: TimeInterval) {

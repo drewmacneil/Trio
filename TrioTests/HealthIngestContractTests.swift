@@ -6,6 +6,70 @@ import Testing
 @testable import Trio
 
 @Suite("Health ingest wire contract", .serialized) struct HealthIngestContractTests {
+    @Test func queuedWatchEatingNowRequiresMatchingReminderAndPreservesTapTime() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-watch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let oldID = HealthIngestMealReminder.begin(
+            leadMinutes: 15, hasInsulin: false, carbEntryId: nil, bolusDecisionId: nil, at: start
+        )
+        let id = HealthIngestMealReminder.begin(
+            leadMinutes: 15, hasInsulin: false, carbEntryId: nil, bolusDecisionId: nil, at: start.addingTimeInterval(60)
+        )
+        let tap = start.addingTimeInterval(16 * 60)
+        HealthIngestMealReminder.noteWatchEatingNow(WatchMealReminderAction(reminderID: oldID, actionTime: tap).payload)
+        HealthIngestMealReminder.noteWatchEatingNow(["mealReminderEatingNow": true])
+        HealthIngestMealReminder.noteWatchEatingNow(["mealReminderEatingNow": true, "mealReminderID": id.uuidString])
+        #expect(HealthIngestMealReminder.current()?.eatingNowAt == nil)
+
+        let action = WatchMealReminderAction(reminderID: id, actionTime: tap)
+        let data = try PropertyListSerialization.data(fromPropertyList: action.payload, format: .binary, options: 0)
+        let queued = try #require(
+            try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        #expect(WatchMealReminderAction(payload: queued) == action)
+        HealthIngestMealReminder.noteWatchEatingNow(queued)
+        HealthIngestMealReminder.noteWatchEatingNow(
+            WatchMealReminderAction(reminderID: id, actionTime: tap.addingTimeInterval(30)).payload
+        )
+        #expect(HealthIngestMealReminder.current()?.id == id)
+        #expect(HealthIngestMealReminder.current()?.eatingNowAt == tap)
+    }
+
+    @Test func phoneEatingNowActionStampsOnlyTheReminderOnTheNotification() throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-phone-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer { HealthIngestTherapy.useTestDirectory(nil) }
+
+        let start = Date(timeIntervalSince1970: 1_700_000_000)
+        let oldID = HealthIngestMealReminder.begin(
+            leadMinutes: 15, hasInsulin: false, carbEntryId: nil, bolusDecisionId: nil, at: start
+        )
+        let id = HealthIngestMealReminder.begin(
+            leadMinutes: 15, hasInsulin: false, carbEntryId: nil, bolusDecisionId: nil, at: start.addingTimeInterval(60)
+        )
+        let tap = start.addingTimeInterval(16 * 60)
+        #expect(BaseTrioAlertManager.mealEatingNowReminderID(in: ["mealReminderEatingNow": true]) == nil)
+        #expect(BaseTrioAlertManager.mealEatingNowReminderID(in: [WatchMessageKeys.mealReminderID: "not-a-uuid"]) == nil)
+
+        let oldInfo: [AnyHashable: Any] = [WatchMessageKeys.mealReminderID: oldID.uuidString]
+        let parsedOld = try #require(BaseTrioAlertManager.mealEatingNowReminderID(in: oldInfo))
+        HealthIngestMealReminder.noteEatingNow(at: tap, reminderID: parsedOld)
+        #expect(HealthIngestMealReminder.current()?.eatingNowAt == nil)
+
+        let info: [AnyHashable: Any] = [WatchMessageKeys.mealReminderID: id.uuidString]
+        let parsed = try #require(BaseTrioAlertManager.mealEatingNowReminderID(in: info))
+        HealthIngestMealReminder.noteEatingNow(at: tap, reminderID: parsed)
+        #expect(HealthIngestMealReminder.current()?.id == id)
+        #expect(HealthIngestMealReminder.current()?.eatingNowAt == tap)
+    }
+
     @Test func mealReminderPinsEveryWireFieldAndEnum() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("health-ingest-contract-\(UUID().uuidString)", isDirectory: true)

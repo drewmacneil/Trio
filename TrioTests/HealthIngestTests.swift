@@ -2540,8 +2540,8 @@ import Testing
         #expect(queries.sampleFormats.count == 2)
         #expect(queries.sampleFormats[0] == queries.sampleFormats[1])
         #expect(sunk == 1)
-        // One sample is a short page. The window has no end bound, so the cursor stays.
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == sampleStart)
+        // The chunk cursor stays at the start; only the anchor advanced.
+        #expect(disk.loadCursors()[HealthIngestType.heartRate] == cursor)
         let advanced = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
         #expect(!advanced.completed)
         #expect(advanced.lastPageSize == 1)
@@ -3925,7 +3925,7 @@ import Testing
         })
         #expect(kept.isEmpty)
         #expect(sunk == 1)
-        // The sample is still before the end bound, and the page is short, so the read continues.
+        // The chunk started at the old end, and a short page still needs an exhaustion read.
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == sampleStart)
         #expect(disk.loadBackfillUntils()[HealthIngestType.heartRate] == sampleStart.addingTimeInterval(10))
         #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.completed == false)
@@ -3985,12 +3985,12 @@ import Testing
         #expect(shortPage.isEmpty)
         #expect(sunk == 2)
         #expect(queries.calls == 1)
-        #expect(disk.loadCursors()[HealthIngestType.sleepStage] == second.startDate)
+        #expect(disk.loadCursors()[HealthIngestType.sleepStage] == since)
         let open = try #require(disk.loadBackfillState()?.types[HealthIngestType.sleepStage])
         #expect(!open.completed)
         #expect(open.lastPageSize == 2)
         #expect(open.lastErrorCode == nil)
-        #expect(open.cursor == second.startDate)
+        #expect(open.cursor == since)
 
         let emptied = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 1, sink: { _ in })
         #expect(emptied.isEmpty)
@@ -3998,7 +3998,7 @@ import Testing
         #expect(disk.loadCursors()[HealthIngestType.sleepStage] == nil)
         let finished = try #require(disk.loadBackfillState()?.types[HealthIngestType.sleepStage])
         #expect(finished.completed)
-        #expect(finished.cursor == second.startDate)
+        #expect(finished.cursor == reader.backfillStateNow)
         #expect(finished.lastPageSize == 0)
         #expect(finished.lastErrorCode == nil)
     }
@@ -4179,7 +4179,7 @@ import Testing
             disk.loadBackfillState()?.types[HealthIngestType.workout]?.lastErrorCode
                 == HealthIngestBackfillErrorCode.timedOut
         )
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == sampleStart)
+        #expect(disk.loadCursors()[HealthIngestType.heartRate] == since)
         let errors = reader.readErrors(preferences: preferences)
         let workoutChunk = HealthIngestBackfillRead.spec(for: HealthIngestType.workout).chunk
         #expect(errors == [
@@ -4469,7 +4469,7 @@ import Testing
         #expect(full.isEmpty)
         #expect(sunk == samples.count)
         let heartChunk = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
-        #expect(heartDisk.loadCursors()[HealthIngestType.heartRate] == samples.last?.startDate)
+        #expect(heartDisk.loadCursors()[HealthIngestType.heartRate] == since)
         #expect(heartDisk.loadCursors()[HealthIngestType.heartRate] != since.addingTimeInterval(heartChunk))
         #expect(heartDisk.loadBackfillState()?.types[HealthIngestType.heartRate]?.completed == false)
     }
@@ -4501,6 +4501,7 @@ import Testing
         #expect(state?[HealthIngestType.exerciseMinutes]?.lastErrorCode == nil)
 
         queries.failIdentifiers = [exercise.identifier]
+        reader.retryHealthKitReadsNow()
         let again = await reader.backfill(preferences: preferences, pageLimit: 10, maxPages: 3, sink: { _ in })
         #expect(again.contains { $0.kind == .read && $0.message.contains(HealthIngestType.exerciseMinutes) })
         #expect(disk.loadCursors()[HealthIngestType.exerciseMinutes] == since.addingTimeInterval(exerciseChunk))
@@ -4659,6 +4660,7 @@ import Testing
         #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.chunkSeconds == heartDefault / 2)
         #expect(disk.loadBackfillState()?.types[HealthIngestType.workout]?.chunkSeconds == workoutDefault / 2)
 
+        reader.retryHealthKitReadsNow()
         let again = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 2, sink: { _ in })
         #expect(again.isEmpty)
         let formats = queries.predicates.map(\.predicateFormat)
@@ -4700,6 +4702,7 @@ import Testing
         let selected = preferences(only: .heart)
         reader.beginBackfill(since: since, until: now, preferences: selected)
         for _ in 0 ..< 8 {
+            reader.retryHealthKitReadsNow()
             _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: { _ in })
         }
         let state = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
@@ -4709,6 +4712,7 @@ import Testing
         #expect(state.cursor == since)
         let floorEnd = since.addingTimeInterval(HealthIngestBackfillChunk.floor)
         let floorPredicate = HKQuery.predicateForSamples(withStart: since, end: floorEnd, options: .strictStartDate)
+        reader.retryHealthKitReadsNow()
         _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: { _ in })
         let heartQuery = queries.identifiers.lastIndex(of: heart.identifier).map { queries.predicates[$0] }
         #expect(heartQuery?.predicateFormat == floorPredicate.predicateFormat)
@@ -4820,17 +4824,18 @@ import Testing
         let selected = preferences(only: .heart)
         reader.beginBackfill(since: since, until: now, preferences: selected)
         var batches: [[Date]] = []
-        let sink: HealthIngestHealthKitReader.PageSink = { records in
+        let sink: ([HealthIngestRecord]) async -> Void = { records in
             batches.append(records.map(\.start))
         }
         _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: sink)
         #expect(batches.isEmpty)
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == since)
 
+        reader.retryHealthKitReadsNow()
         _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: sink)
         #expect(batches.count == 1)
         #expect(batches[0] == [since.addingTimeInterval(offsets[0]), since.addingTimeInterval(offsets[1])])
-        #expect(disk.loadCursors()[HealthIngestType.heartRate] == since.addingTimeInterval(offsets[1]))
+        #expect(disk.loadCursors()[HealthIngestType.heartRate] == since)
         let half = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk / 2
         let halfPredicate = HKQuery.predicateForSamples(
             withStart: since,
@@ -4843,7 +4848,7 @@ import Testing
         #expect(abs(bounds.start.timeIntervalSince(since)) < 1)
         #expect(abs(bounds.end.timeIntervalSince(since.addingTimeInterval(half))) < 1)
 
-        for _ in 0 ..< 4 {
+        for _ in 0 ..< 6 {
             _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: sink)
         }
         #expect(Set(batches.flatMap { $0 }) == Set(samples.map(\.startDate)))
@@ -4885,6 +4890,7 @@ import Testing
         #expect(workoutEvent.chunkSpanSeconds == Int(workoutChunk))
         #expect(workoutEvent.resolvedAt == nil)
 
+        reader.retryHealthKitReadsNow()
         _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 4, sink: { _ in })
         log = disk.loadReadErrorLog()
         let heartOpen = log.events.filter { $0.recordType == HealthIngestType.heartRate }
@@ -5274,6 +5280,7 @@ import Testing
         #expect(openLines.code == "7")
         #expect(openLines.recordedChunk == "6 h chunk")
         #expect(openLines.currentChunk == "Current 6 h chunk")
+        reader.retryHealthKitReadsNow()
         let retried = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: { _ in })
         #expect(retried.isEmpty)
         let chunk = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
@@ -5305,7 +5312,68 @@ import Testing
     }
 }
 
-private final class ChunkedBackfillQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private extension HealthIngestHealthKitReader {
+    func backfill(
+        preferences: HealthIngestPreferences,
+        pageLimit: Int,
+        maxPages: Int,
+        sink: ([HealthIngestRecord]) async -> Void
+    ) async -> [HealthIngestFailure] {
+        await backfill(preferences: preferences, pageLimit: pageLimit, maxPages: maxPages, durableSink: { records in
+            await sink(records)
+            return true
+        })
+    }
+
+    func incremental(
+        preferences: HealthIngestPreferences,
+        pageLimit: Int,
+        maxPagesPerKind: Int,
+        sink: ([HealthIngestRecord]) async -> Void
+    ) async -> [HealthIngestFailure] {
+        await incremental(preferences: preferences, pageLimit: pageLimit, maxPagesPerKind: maxPagesPerKind, durableSink: { records in
+            await sink(records)
+            return true
+        })
+    }
+}
+
+private protocol BackfillQueryFixture: HealthIngestHealthKitQuerying {
+    func samples(type: HKSampleType, predicate: NSPredicate, limit: Int, timeout: TimeInterval) async throws -> [HKSample]
+    func anchored(
+        type: HKSampleType,
+        predicate: NSPredicate?,
+        anchor: HKQueryAnchor?,
+        limit: Int,
+        timeout: TimeInterval
+    ) async throws -> (samples: [HKSample], anchor: HKQueryAnchor?)
+    var cursorOffsets: [HKQueryAnchor: Int] { get set }
+}
+
+private extension BackfillQueryFixture {
+    func anchoredPage(
+        type: HKSampleType,
+        predicate: NSPredicate?,
+        anchor: HKQueryAnchor?,
+        limit: Int,
+        timeout: TimeInterval
+    ) async throws -> HealthIngestAnchoredPage {
+        guard let predicate, let bounds = HealthIngestSampleWindow.bounds(predicate) else {
+            let result = try await anchored(type: type, predicate: predicate, anchor: anchor, limit: limit, timeout: timeout)
+            return .init(samples: result.samples, anchor: result.anchor, deletedCount: 0)
+        }
+        let offset = anchor.flatMap { cursorOffsets[$0] } ?? 0
+        let result = try await samples(type: type, predicate: predicate, limit: HKObjectQueryNoLimit, timeout: timeout)
+        let matching = result.filter { bounds.start <= $0.startDate && $0.startDate < bounds.end }
+        let page = Array(matching.dropFirst(offset).prefix(limit))
+        let next = page.isEmpty ? anchor : HKQueryAnchor(fromValue: offset + page.count)
+        if let next { cursorOffsets[next] = offset + page.count }
+        return .init(samples: page, anchor: next, deletedCount: 0)
+    }
+}
+
+private final class ChunkedBackfillQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     struct Call {
         var identifier: String
         var predicate: NSPredicate
@@ -5340,7 +5408,8 @@ private final class ChunkedBackfillQueries: HealthIngestHealthKitQuerying, @unch
     }
 }
 
-private final class SleepBackfillQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private final class SleepBackfillQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     var pages: [[HKSample]] = []
     private var index = 0
     private(set) var calls = 0
@@ -5374,7 +5443,8 @@ private final class SleepBackfillQueries: HealthIngestHealthKitQuerying, @unchec
     }
 }
 
-private final class RecordingHealthQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private final class RecordingHealthQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     var failIdentifiers: Set<String> = []
     var samplesByIdentifier: [String: [HKSample]] = [:]
     var predicates: [NSPredicate] = []
@@ -5403,7 +5473,8 @@ private final class RecordingHealthQueries: HealthIngestHealthKitQuerying, @unch
     }
 }
 
-private final class ScriptedHealthKitQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private final class ScriptedHealthKitQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     var failHeartSamples = false
     var failHeartAnchored = false
     var lockDuringSample = false
@@ -5457,7 +5528,7 @@ private final class ScriptedHealthKitQueries: HealthIngestHealthKitQuerying, @un
         }
         heartAnchors.append(anchor)
         if failHeartAnchored { throw Self.locked }
-        return (heartSample.map { [$0] } ?? [], HKQueryAnchor(fromValue: 4))
+        return (anchor == nil ? heartSample.map { [$0] } ?? [] : [], HKQueryAnchor(fromValue: 4))
     }
 }
 
@@ -5519,7 +5590,8 @@ private enum HealthIngestSampleWindow {
     }
 }
 
-private final class ShrinkingBackfillQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private final class ShrinkingBackfillQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     var timeoutsRemaining: [String: Int] = [:]
     var samplesByIdentifier: [String: [HKSample]] = [:]
     private(set) var predicates: [NSPredicate] = []
@@ -5557,7 +5629,8 @@ private final class ShrinkingBackfillQueries: HealthIngestHealthKitQuerying, @un
     }
 }
 
-private final class CodedFailureQueries: HealthIngestHealthKitQuerying, @unchecked Sendable {
+private final class CodedFailureQueries: BackfillQueryFixture, @unchecked Sendable {
+    var cursorOffsets: [HKQueryAnchor: Int] = [:]
     var code = 7
     private var thrown = false
     private(set) var predicates: [NSPredicate] = []

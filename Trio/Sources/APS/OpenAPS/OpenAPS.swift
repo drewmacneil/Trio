@@ -321,7 +321,8 @@ final class OpenAPS {
             preferences.sigmoid = false
         }
 
-        // Determine basal. The capture records the inputs needed to replay this cycle.
+        // Capture the engine result before updating timestamp or publishing its Core Data
+        // row. The uploader can wait for capture; dosing never waits for the writer.
         let orefDetermination = try HealthIngestLoopCapture.recording(
             profile: profile,
             autosens: autosens,

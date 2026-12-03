@@ -1,3 +1,5 @@
+import Foundation
+
 enum WatchMessageKeys {
     // Request/Response Keys
     static let date = "date"
@@ -70,6 +72,8 @@ enum WatchMessageKeys {
     static let snoozeDuration = "snoozeDuration"
     /// Watch "Eating now" on a meal-time reminder. The phone records the time and does not snooze.
     static let mealReminderEatingNow = "mealReminderEatingNow"
+    static let mealReminderID = "mealReminderID"
+    static let mealReminderActionTime = "mealReminderActionTime"
     static let snoozeUntilDate = "snoozeUntilDate"
 
     // Forecast
@@ -95,4 +99,32 @@ enum WatchMessageKeys {
     static let forecastConeMin = "forecastConeMin"
     static let forecastConeMax = "forecastConeMax"
     static let forecastLines = "forecastLines"
+}
+
+struct WatchMealReminderAction: Equatable {
+    let reminderID: UUID
+    let actionTime: Date
+
+    init(reminderID: UUID, actionTime: Date) {
+        self.reminderID = reminderID
+        self.actionTime = actionTime
+    }
+
+    init?(payload: [String: Any]) {
+        guard payload[WatchMessageKeys.mealReminderEatingNow] as? Bool == true,
+              let rawID = payload[WatchMessageKeys.mealReminderID] as? String,
+              let id = UUID(uuidString: rawID),
+              let timestamp = payload[WatchMessageKeys.mealReminderActionTime] as? TimeInterval,
+              timestamp.isFinite
+        else { return nil }
+        self.init(reminderID: id, actionTime: Date(timeIntervalSince1970: timestamp))
+    }
+
+    var payload: [String: Any] {
+        [
+            WatchMessageKeys.mealReminderEatingNow: true,
+            WatchMessageKeys.mealReminderID: reminderID.uuidString,
+            WatchMessageKeys.mealReminderActionTime: actionTime.timeIntervalSince1970
+        ]
+    }
 }

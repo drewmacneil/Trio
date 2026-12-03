@@ -84,6 +84,15 @@ import Testing
         #expect(unlabeled.failureKind == nil)
     }
 
+    @Test func readErrorKindStringsAreStable() {
+        #expect(HealthIngestReadErrorKind.timedOut.rawValue == "timedOut")
+        #expect(HealthIngestReadErrorKind.databaseInaccessible.rawValue == "databaseInaccessible")
+        #expect(HealthIngestReadErrorKind.other.rawValue == "other")
+        #expect(HealthIngestReadErrorKind.classify(HealthIngestBackfillErrorCode.timedOut) == .timedOut)
+        #expect(HealthIngestReadErrorKind.classify(HealthIngestProtectedData.databaseInaccessibleCode) == .databaseInaccessible)
+        #expect(HealthIngestReadErrorKind.classify(42) == .other)
+    }
+
     @Test func carbWireAlwaysSendsIsFPU() async throws {
         let stack = try await CoreDataStack.createForTests()
         let context = stack.newTaskContext()

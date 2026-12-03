@@ -51,6 +51,13 @@ struct HealthIngestTypeBackfillState: Codable, Equatable {
     var windowStart: Date? = nil
     var coveredUntil: Date? = nil
     var readThroughNow: Bool? = nil
+    /// Seconds the next page reads. Nil uses the type's default chunk.
+    /// Files written before this field existed omit it and keep that default.
+    var chunkSeconds: TimeInterval? = nil
+    /// Successful pages in a row at `chunkSeconds`. Nil is zero. A timeout clears it.
+    var consecutiveSuccesses: Int? = nil
+    /// Failed reads in a row. Nil is zero. A successful page clears it.
+    var consecutiveFailures: Int? = nil
 }
 
 struct HealthIngestBackfillStateFile: Codable, Equatable {
@@ -367,6 +374,44 @@ enum HealthIngestBackfillRead {
     }
 }
 
+/// How far a timed-out backfill page shrinks, and how a run of successes grows it back.
+/// Every type uses this. The floor and the grow rule do not depend on the record type.
+enum HealthIngestBackfillChunk {
+    /// Shortest span a timeout may request. A page that still times out stays here and retries.
+    static let floor: TimeInterval = 15 * 60
+    /// Successful pages at the current span before that span doubles, up to the type default.
+    static let successesBeforeGrow = 2
+
+    static func clamped(_ stored: TimeInterval?, defaultChunk: TimeInterval) -> TimeInterval {
+        guard let stored, stored > 0 else { return defaultChunk }
+        return min(defaultChunk, max(floor, stored))
+    }
+
+    /// Half of `current`, but not shorter than `floor`.
+    static func shrink(_ current: TimeInterval) -> TimeInterval {
+        max(floor, current / 2)
+    }
+
+    struct Grown: Equatable {
+        var chunk: TimeInterval
+        var successes: Int
+    }
+
+    /// A success at the default leaves the span there. Below the default, the span
+    /// doubles once `successesBeforeGrow` pages have succeeded, and the streak restarts.
+    static func succeeded(current: TimeInterval, successes: Int, defaultChunk: TimeInterval) -> Grown {
+        let capped = min(max(current, floor), defaultChunk)
+        if capped >= defaultChunk {
+            return Grown(chunk: defaultChunk, successes: 0)
+        }
+        let next = successes + 1
+        guard next >= successesBeforeGrow else {
+            return Grown(chunk: capped, successes: next)
+        }
+        return Grown(chunk: min(defaultChunk, capped * 2), successes: 0)
+    }
+}
+
 /// One HealthKit query's date window. Every type uses this. `chunk` comes from
 /// `HealthIngestBackfillRead` and is not chosen inside this function.
 enum HealthIngestBackfillPage {
@@ -550,7 +595,10 @@ final class HealthIngestHealthKitReader {
                 completed: false,
                 windowStart: read.windowStart,
                 coveredUntil: read.coveredUntil,
-                readThroughNow: read.readThroughNow
+                readThroughNow: read.readThroughNow,
+                chunkSeconds: state.chunkSeconds,
+                consecutiveSuccesses: state.consecutiveSuccesses,
+                consecutiveFailures: nil
             )
             untils[kind.recordType] = read.until
         }
@@ -711,11 +759,12 @@ final class HealthIngestHealthKitReader {
         }
         let now = backfillStateNow ?? Date()
         let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
+        let chunk = currentChunk(for: kind.recordType)
         let page = HealthIngestBackfillPage.query(
             cursor: cursor,
             until: until,
             now: now,
-            chunk: spec.chunk
+            chunk: chunk
         )
         if page.emptyFinishesType, let end = page.end, cursor >= end {
             savePage(recordType: kind.recordType, cursor: cursor, pageSize: 0, completed: true)
@@ -732,7 +781,15 @@ final class HealthIngestHealthKitReader {
             // Same rule as the anchored path: do not finish or advance this cursor unless
             // the page was actually readable. An empty result while locked used to clear it.
             if await deviceCanReadProtectedData() == false {
-                recordReadError(recordType: kind.recordType, code: HealthIngestProtectedData.databaseInaccessibleCode)
+                recordReadError(
+                    recordType: kind.recordType,
+                    code: HealthIngestProtectedData.databaseInaccessibleCode,
+                    at: now,
+                    chunkStart: cursor,
+                    chunkEnd: page.end,
+                    timeoutSeconds: spec.timeout,
+                    shrinkChunk: nil
+                )
                 return Self.pausedFailure()
             }
             let kept = samples.filter { sample in
@@ -776,7 +833,15 @@ final class HealthIngestHealthKitReader {
             let timedOut = error is HealthIngestQueryTimeout
             if !timedOut, error is CancellationError || Task.isCancelled { return nil }
             warning(.healthKit, "Health Ingest \(kind.recordType) backfill failed", error: error)
-            recordReadError(recordType: kind.recordType, code: Self.errorCode(error))
+            recordReadError(
+                recordType: kind.recordType,
+                code: Self.errorCode(error),
+                at: now,
+                chunkStart: cursor,
+                chunkEnd: page.end,
+                timeoutSeconds: spec.timeout,
+                shrinkChunk: timedOut ? chunk : nil
+            )
             if HealthIngestProtectedData.isDatabaseInaccessible(error) {
                 return Self.pausedFailure()
             }
@@ -803,23 +868,80 @@ final class HealthIngestHealthKitReader {
     }
 
     private func savePage(recordType: String, cursor: Date, pageSize: Int, completed: Bool) {
+        let at = backfillStateNow ?? Date()
         updateState(recordType: recordType) { state in
             state.cursor = cursor
             state.lastPageSize = pageSize
             state.lastErrorCode = nil
+            state.consecutiveFailures = 0
             state.completed = completed
             if !completed, state.readThroughNow != true {
                 state.coveredUntil = max(state.coveredUntil ?? cursor, cursor)
             }
+            let spec = HealthIngestBackfillRead.spec(for: recordType)
+            let grown = HealthIngestBackfillChunk.succeeded(
+                current: HealthIngestBackfillChunk.clamped(state.chunkSeconds, defaultChunk: spec.chunk),
+                successes: state.consecutiveSuccesses ?? 0,
+                defaultChunk: spec.chunk
+            )
+            if grown.chunk >= spec.chunk {
+                state.chunkSeconds = nil
+                state.consecutiveSuccesses = nil
+            } else {
+                state.chunkSeconds = grown.chunk
+                state.consecutiveSuccesses = grown.successes
+            }
         }
         persist()
+        resolveReadErrors(recordType: recordType, at: at)
     }
 
-    private func recordReadError(recordType: String, code: Int) {
+    /// `shrinkChunk` is the span that timed out. Other failures keep the span and still log.
+    private func recordReadError(
+        recordType: String,
+        code: Int,
+        at: Date,
+        chunkStart: Date,
+        chunkEnd: Date?,
+        timeoutSeconds: TimeInterval,
+        shrinkChunk: TimeInterval?
+    ) {
         updateState(recordType: recordType) { state in
             state.lastErrorCode = code
+            state.consecutiveFailures = (state.consecutiveFailures ?? 0) + 1
+            state.consecutiveSuccesses = 0
+            if let shrinkChunk {
+                let next = HealthIngestBackfillChunk.shrink(shrinkChunk)
+                let spec = HealthIngestBackfillRead.spec(for: recordType)
+                state.chunkSeconds = next >= spec.chunk ? nil : next
+            }
         }
         persist()
+        var log = disk.loadReadErrorLog()
+        log.record(
+            recordType: recordType,
+            code: code,
+            at: at,
+            chunkStart: chunkStart,
+            chunkEnd: chunkEnd,
+            timeoutSeconds: timeoutSeconds
+        )
+        disk.saveReadErrorLog(log)
+    }
+
+    private func resolveReadErrors(recordType: String, at: Date) {
+        var log = disk.loadReadErrorLog()
+        guard log.events.contains(where: { $0.recordType == recordType && $0.resolvedAt == nil }) else { return }
+        log.resolve(recordType: recordType, at: at)
+        disk.saveReadErrorLog(log)
+    }
+
+    private func currentChunk(for recordType: String) -> TimeInterval {
+        let spec = HealthIngestBackfillRead.spec(for: recordType)
+        lock.lock()
+        let stored = states[recordType]?.chunkSeconds
+        lock.unlock()
+        return HealthIngestBackfillChunk.clamped(stored, defaultChunk: spec.chunk)
     }
 
     private func updateState(recordType: String, _ body: (inout HealthIngestTypeBackfillState) -> Void) {
@@ -868,8 +990,32 @@ final class HealthIngestHealthKitReader {
             guard let state = states[kind.recordType], !state.completed, let code = state.lastErrorCode else {
                 return nil
             }
-            return HealthIngestTypeReadError(recordType: kind.recordType, code: code)
+            return HealthIngestTypeReadError(
+                recordType: kind.recordType,
+                code: code,
+                consecutiveFailures: state.consecutiveFailures ?? 0,
+                chunkSeconds: HealthIngestBackfillChunk.clamped(
+                    state.chunkSeconds,
+                    defaultChunk: HealthIngestBackfillRead.spec(for: kind.recordType).chunk
+                )
+            )
         }
+    }
+
+    /// The span the next page will use for each type that has backfill state.
+    func chunkSpans(preferences: HealthIngestPreferences) -> [String: TimeInterval] {
+        loadIfNeeded()
+        lock.lock()
+        defer { lock.unlock() }
+        var spans: [String: TimeInterval] = [:]
+        for kind in Self.readTypes() where preferences.isOn(kind.category) {
+            guard states[kind.recordType] != nil else { continue }
+            spans[kind.recordType] = HealthIngestBackfillChunk.clamped(
+                states[kind.recordType]?.chunkSeconds,
+                defaultChunk: HealthIngestBackfillRead.spec(for: kind.recordType).chunk
+            )
+        }
+        return spans
     }
 
     /// The exclusive end shared by every pending type. Nil when any pending type

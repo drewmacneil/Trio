@@ -233,7 +233,83 @@ struct HealthIngestFailure: Equatable {
 struct HealthIngestTypeReadError: Equatable, Identifiable {
     var recordType: String
     var code: Int
+    /// Failed reads in a row for this type. The card waits for `HealthIngestCardPolicy.persistedFailureCount`.
+    var consecutiveFailures: Int = 0
+    /// Span the next page will read.
+    var chunkSeconds: TimeInterval = 0
     var id: String { recordType }
+}
+
+/// Sentences for a read error. Built from `kind` and the type's display name.
+/// A stored message is never parsed back into these fields.
+enum HealthIngestReadErrorCopy {
+    static func codeText(_ code: Int) -> String {
+        String(code)
+    }
+
+    static func label(kind: HealthIngestReadErrorKind, recordType: String) -> String {
+        let name = HealthIngestType.displayName(recordType).lowercased()
+        switch kind {
+        case .timedOut:
+            return "Timed out reading \(name)"
+        case .databaseInaccessible:
+            return "Couldn't read \(name) while the iPhone was locked"
+        case .other:
+            return "Couldn't read \(name)"
+        }
+    }
+
+    static func spanText(_ seconds: TimeInterval) -> String {
+        let total = max(0, Int(seconds.rounded()))
+        let days = total / 86_400
+        let hours = (total % 86_400) / 3600
+        let minutes = (total % 3600) / 60
+        let secs = total % 60
+        var parts: [String] = []
+        if days > 0 {
+            parts.append(days == 1 ? "1 day" : "\(days) days")
+        }
+        if hours > 0 {
+            parts.append(hours == 1 ? "1 hour" : "\(hours) hours")
+        }
+        if minutes > 0 {
+            parts.append(minutes == 1 ? "1 minute" : "\(minutes) minutes")
+        }
+        if secs > 0 || parts.isEmpty {
+            parts.append(secs == 1 ? "1 second" : "\(secs) seconds")
+        }
+        return parts.joined(separator: " ")
+    }
+
+    static func when(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "Today at \(date.formatted(date: .omitted, time: .shortened))"
+        }
+        return date.formatted(date: .abbreviated, time: .shortened)
+    }
+
+    static func range(start: Date, end: Date?, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let startText = when(start, now: now, calendar: calendar)
+        guard let end else { return startText }
+        return "\(startText) – \(when(end, now: now, calendar: calendar))"
+    }
+}
+
+/// The Diagnostics row on the Data Upload screen.
+enum HealthIngestDiagnosticsLine {
+    static func summary(openReadErrors: Int, rejectedCount: Int, queueDepth: Int) -> String {
+        if openReadErrors > 0 {
+            let reads = openReadErrors == 1 ? "1 read error" : "\(openReadErrors) read errors"
+            if rejectedCount > 0 {
+                return "\(reads) · \(rejectedCount.formatted()) rejected"
+            }
+            return reads
+        }
+        if rejectedCount > 0 {
+            return "\(rejectedCount.formatted()) rejected"
+        }
+        return queueDepth == 0 ? "Nothing waiting" : "\(queueDepth.formatted()) waiting"
+    }
 }
 
 struct HealthIngestBackfillProgress: Equatable {
@@ -388,15 +464,53 @@ struct HealthIngestStatus: Equatable {
     /// Per-type HealthKit read failures still open. Empty when every pending type
     /// last read successfully.
     var typeReadErrors: [HealthIngestTypeReadError] = []
+    /// Open and resolved read failures from the on-disk log.
+    var readErrorEvents: [HealthIngestReadErrorEvent] = []
+    /// Next backfill span per type, in seconds.
+    var backfillChunkSeconds: [String: TimeInterval] = [:]
 
-    /// Card line for `typeReadErrors`. The number is the stored code.
-    var readErrorLine: String? {
-        guard let first = typeReadErrors.first else { return nil }
-        let name = HealthIngestType.displayName(first.recordType)
-        if typeReadErrors.count == 1 {
-            return "\(name) read error \(first.code)"
+    var openReadErrors: [HealthIngestReadErrorEvent] {
+        readErrorEvents.filter { $0.resolvedAt == nil }.sorted { $0.at > $1.at }
+    }
+
+    var resolvedReadErrors: [HealthIngestReadErrorEvent] {
+        readErrorEvents.filter { $0.resolvedAt != nil }.sorted {
+            ($0.resolvedAt ?? $0.at) > ($1.resolvedAt ?? $1.at)
         }
-        return "\(name) read error \(first.code) · \(typeReadErrors.count) types"
+    }
+
+    var openReadErrorCount: Int { openReadErrors.count }
+
+    func chunkSpan(for recordType: String) -> TimeInterval {
+        if let stored = backfillChunkSeconds[recordType] {
+            return stored
+        }
+        return typeReadErrors.first { $0.recordType == recordType }?.chunkSeconds
+            ?? HealthIngestBackfillRead.spec(for: recordType).chunk
+    }
+
+    /// Card line for types whose read has failed at least
+    /// `HealthIngestCardPolicy.persistedFailureCount` times in a row.
+    /// One timeout is not enough. The number is the stored code, without grouping.
+    var readErrorLine: String? {
+        let persisted = typeReadErrors.filter {
+            $0.consecutiveFailures >= HealthIngestCardPolicy.persistedFailureCount
+        }
+        guard let first = persisted.first else { return nil }
+        let name = HealthIngestType.displayName(first.recordType)
+        let code = HealthIngestReadErrorCopy.codeText(first.code)
+        if persisted.count == 1 {
+            return "\(name) read error \(code)"
+        }
+        return "\(name) read error \(code) · \(persisted.count) types"
+    }
+
+    var diagnosticsSummary: String {
+        HealthIngestDiagnosticsLine.summary(
+            openReadErrors: openReadErrorCount,
+            rejectedCount: rejectedCount,
+            queueDepth: queueDepth
+        )
     }
 
     static let rewritingTitle = "Rewriting"

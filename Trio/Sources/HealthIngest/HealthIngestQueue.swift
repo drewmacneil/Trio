@@ -443,6 +443,16 @@ final class HealthIngestDisk {
         save(seen, name: "first-seen.json")
     }
 
+    func loadSettingsActivations() -> HealthIngestSettingsActivationState {
+        load(HealthIngestSettingsActivationState.self, name: HealthIngestSettingsActivationStore.fileName)
+            ?? HealthIngestSettingsActivationState()
+    }
+
+    @discardableResult
+    func saveSettingsActivations(_ state: HealthIngestSettingsActivationState) -> Bool {
+        save(state, name: HealthIngestSettingsActivationStore.fileName)
+    }
+
     /// Ids the server has accepted, keyed by record type. Missing keys were not scanned.
     func loadUploadedIDs() -> [String: [String]] {
         load([String: [String]].self, name: "uploaded-ids.json") ?? [:]

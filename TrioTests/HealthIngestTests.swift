@@ -5067,6 +5067,7 @@ import Testing
             HealthIngestType.tempTarget: "temp target",
             HealthIngestType.profileSnapshot: "profile snapshot",
             HealthIngestType.settingsSnapshot: "settings snapshot",
+            HealthIngestType.settingsActivation: "settings activation",
             HealthIngestType.smb: "SMB",
             HealthIngestType.loopCycle: "loop cycle",
             HealthIngestType.pumpEvent: "pump event",

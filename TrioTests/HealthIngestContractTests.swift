@@ -755,6 +755,44 @@ import Testing
         #expect(found?.id != otherID)
     }
 
+    @Test func settingsActivationUsesTheServerWireNames() throws {
+        #expect(HealthIngestType.settingsActivation == "settings_activation")
+        #expect(HealthIngestWire.settingsActivationSnapshotField == "settingsSnapshotId")
+        let field = HealthIngestWire.settingsActivationSnapshotField
+        let payload = HealthIngestJSON.object([
+            "values": .object(["pumpSettings": .object(["maxBolus": .number(10)])])
+        ])
+        let snapshotID = HealthIngestCanonicalJSON.contentID(prefix: HealthIngestWire.settingsIDPrefix, payload: payload)
+        #expect(snapshotID.range(of: #"^settings:[0-9a-f]{32}$"#, options: .regularExpression) != nil)
+        let snapshot = HealthIngestRecord(
+            type: HealthIngestType.settingsSnapshot,
+            id: snapshotID,
+            start: Date(timeIntervalSince1970: 1_700_000_000),
+            end: nil,
+            tz: "America/Los_Angeles",
+            payload: payload
+        )
+        let originalStart = snapshot.start
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-activation-wire-\(UUID().uuidString)", isDirectory: true)
+        let disk = try HealthIngestDisk(directory: directory)
+        let store = HealthIngestSettingsActivationStore(disk: disk) {
+            "fd310370-27ea-4d7e-b085-9c60f3715c37"
+        }
+        let activation = try #require(store.activations(alongside: [snapshot], now: Date(timeIntervalSince1970: 1_700_003_600)).first)
+        #expect(snapshot.id == snapshotID)
+        #expect(snapshot.start == originalStart)
+        #expect(snapshot.type == HealthIngestType.settingsSnapshot)
+        let wire = try recordJSON(activation)
+        #expect(wire["type"] as? String == HealthIngestType.settingsActivation)
+        #expect(wire["id"] as? String == "fd310370-27ea-4d7e-b085-9c60f3715c37")
+        #expect(wire["end"] == nil)
+        #expect(wire["tz"] as? String == "America/Los_Angeles")
+        let body = try #require(wire["payload"] as? [String: Any])
+        #expect(Set(body.keys) == [field])
+        #expect(body[field] as? String == snapshotID)
+    }
+
     @Test func appleHealthPayloadsUseContractKeys() throws {
         let start = Date(timeIntervalSince1970: 1_700_000_000)
         let glucoseType = try #require(HKQuantityType.quantityType(forIdentifier: .bloodGlucose))

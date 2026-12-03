@@ -1314,6 +1314,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         }
 
         let mark = FlushMark(sentAny: sentAny, failed: failed)
+        let settingsActivations = HealthIngestSettingsActivationStore(disk: disk)
         if !failed, !Task.isCancelled {
             // Live G7 fields are logging only. This does not read or write the
             // Core Data rewind cursor. Snapshot before the live window so those
@@ -1359,6 +1360,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                             }
                             batch.append(contentsOf: HealthIngestTherapy.drain(preferences: prefs))
                         }
+                        batch.append(contentsOf: settingsActivations.activations(alongside: batch, now: now))
                         return (batch, batchErrors)
                     },
                     onHealthKitBackfill: { since in
@@ -1367,7 +1369,11 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                     enqueueDurably: { records in
                         guard let pending = try? HealthIngestDeletionOutbox.pending(in: disk.directory) else { return false }
                         let eligible = HealthIngestDeletionOutbox.excludingTargets(of: pending, from: records)
-                        return await enqueuePage(eligible)
+                        let saved = await enqueuePage(eligible)
+                        if saved {
+                            settingsActivations.noteQueued(eligible)
+                        }
+                        return saved
                     },
                     beforeStoredHistory: { _ in
                         let outcome = await self.drainPriorityBeforeSlowRead(

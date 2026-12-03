@@ -77,6 +77,7 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
         case .profilesAndSettings: return [
                 HealthIngestType.profileSnapshot,
                 HealthIngestType.settingsSnapshot,
+                HealthIngestType.settingsActivation,
                 HealthIngestType.profileSwitch,
                 HealthIngestType.deletion
             ]

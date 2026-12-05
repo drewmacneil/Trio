@@ -245,6 +245,7 @@ jobs:
       # SwiftFormat build phase. DerivedData stays in the runner default
       # location, outside the repo, so later runs compile incrementally.
       - name: Test synced tree before archive
+        timeout-minutes: 60
         env:
           CI: true
           # xcodebuild blocks its log when stdout is a pipe. Without this the

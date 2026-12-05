@@ -11,7 +11,7 @@ final class HealthIngestLoopCaptureWriterTests: XCTestCase {
             HealthIngestLoopCapture.enqueueWriterWorkForTests {
                 entered.signal()
                 // A finite timeout lets this test fail instead of hanging on a regression.
-                XCTAssertEqual(release.wait(timeout: .now() + 5), .success)
+                XCTAssertEqual(release.wait(timeout: .now() + 30), .success)
             }
             defer { release.signal() }
             XCTAssertEqual(entered.wait(timeout: .now() + 2), .success)

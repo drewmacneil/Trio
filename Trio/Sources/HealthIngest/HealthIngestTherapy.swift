@@ -107,10 +107,12 @@ enum HealthIngestTherapy {
         pendingClaims = []
         HealthIngestLiveCGM.discardCachedStore()
         HealthIngestMealReminder.resetForTests()
-        HealthIngestLoopCapture.useTestDirectory(url)
         beforeDiskRead = nil
         afterLoad = nil
         lock.unlock()
+        // Capture setup syncs queues that performAndWait on Core Data. The therapy
+        // lock must not be held across that wait.
+        HealthIngestLoopCapture.useTestDirectory(url)
     }
 
     // MARK: - Bolus decision

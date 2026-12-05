@@ -363,7 +363,12 @@ enum HealthIngestLoopCapture {
     }
 
     static func useTestDirectory(_ url: URL?) {
-        withReadAccess { directoryOverride = url }
+        // Drain in-flight captures before retargeting the directory. Those queues
+        // performAndWait on Core Data, so this sync holds neither lock.
+        flushPending()
+        isolation.lock()
+        defer { isolation.unlock() }
+        withStorage { directoryOverride = url }
     }
 
     private static func remember(_ kept: KeptFields) {

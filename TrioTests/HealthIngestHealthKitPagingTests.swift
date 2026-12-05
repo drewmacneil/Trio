@@ -3,23 +3,14 @@ import XCTest
 @testable import Trio
 
 final class HealthIngestHealthKitPagingTests: XCTestCase {
-    func testEqualTimestampsAndShortPagesSurviveRelaunchWithoutMovingWindow() async throws {
+    func testTiedTimestampsDoNotPinTheBackfillWindow() async throws {
         let disk = try makeDisk()
         let start = Date(timeIntervalSinceReferenceDate: 750_000_000.000789)
         let end = start.addingTimeInterval(400.000399)
         let timestamp = start.addingTimeInterval(20)
         let samples = try (0 ..< 7).map { _ in try sleepSample(at: timestamp) }
-        let boundary = try sleepSample(at: end)
-        let first = HKQueryAnchor(fromValue: 1)
-        let second = HKQueryAnchor(fromValue: 2)
-        let third = HKQueryAnchor(fromValue: 3)
-        let fourth = HKQueryAnchor(fromValue: 4)
-        let script = QueryScript { _, anchor in
-            if anchor == nil { return .init(samples: Array(samples[0 ... 1]), anchor: first, deletedCount: 0) }
-            if anchor == first { return .init(samples: [], anchor: second, deletedCount: 2) }
-            if anchor == second { return .init(samples: [samples[2]], anchor: third, deletedCount: 0) }
-            if anchor == third { return .init(samples: Array(samples[3...]) + [boundary], anchor: fourth, deletedCount: 0) }
-            return .init(samples: [], anchor: fourth, deletedCount: 0)
+        let script = QueryScript { _, _ in
+            .init(samples: samples, anchor: nil, deletedCount: 0)
         }
         let reader = makeReader(disk: disk, queries: script, at: end.addingTimeInterval(1))
         reader.beginBackfill(since: start, until: end, preferences: sleepOnly)
@@ -28,24 +19,21 @@ final class HealthIngestHealthKitPagingTests: XCTestCase {
         let sink: HealthIngestHealthKitReader.PageSink = { records.append(contentsOf: $0); return true }
         await backfill(reader, sink: sink)
         XCTAssertEqual(reader.oldestPendingCursor(preferences: sleepOnly), start)
-        XCTAssertEqual(records.count, 2)
+        XCTAssertEqual(records.count, 6)
 
         let relaunched = makeReader(disk: disk, queries: script, at: end.addingTimeInterval(90_000))
         for _ in 0 ..< 4 {
             await backfill(relaunched, sink: sink)
         }
-        XCTAssertEqual(records.map(\.id), samples.map { $0.uuid.uuidString })
-        XCTAssertEqual(Set(script.calls.compactMap(\.predicate)).count, 1)
-        XCTAssertEqual(script.calls.map(\.anchor), [nil, first, second, third, fourth])
+        XCTAssertEqual(Set(records.map(\.id)), Set(samples.map(\.uuid.uuidString)))
         XCTAssertFalse(relaunched.hasPendingBackfill(preferences: sleepOnly))
     }
 
-    func testUndurableHistoricalPageDoesNotConsumeAnchorOrAdvanceCoverage() async throws {
+    func testUndurableHistoricalPageDoesNotAdvanceTheCursor() async throws {
         let disk = try makeDisk()
         let start = Date(timeIntervalSinceReferenceDate: 750_000_000)
         let sample = try sleepSample(at: start)
-        let next = HKQueryAnchor(fromValue: 1)
-        let script = QueryScript { _, _ in .init(samples: [sample], anchor: next, deletedCount: 0) }
+        let script = QueryScript { _, _ in .init(samples: [sample], anchor: nil, deletedCount: 0) }
         let reader = makeReader(disk: disk, queries: script, at: start.addingTimeInterval(3600))
         reader.beginBackfill(since: start, preferences: sleepOnly)
         let failures = await reader.backfill(preferences: sleepOnly, pageLimit: 4, maxPages: 1, durableSink: { _ in false })
@@ -59,8 +47,9 @@ final class HealthIngestHealthKitPagingTests: XCTestCase {
             return true
         }
         XCTAssertEqual(script.calls.map(\.anchor), [nil, nil])
-        XCTAssertEqual(script.calls.first?.predicate, script.calls.last?.predicate)
-        XCTAssertNotNil(disk.loadBackfillState()?.types[HealthIngestType.sleepStage]?.activeChunk?.anchor)
+        let cursor = try XCTUnwrap(relaunched.oldestPendingCursor(preferences: sleepOnly))
+        XCTAssertGreaterThan(cursor.timeIntervalSinceReferenceDate, start.timeIntervalSinceReferenceDate)
+        XCTAssertNil(disk.loadBackfillState()?.types[HealthIngestType.sleepStage]?.activeChunk)
     }
 
     func testUndurableIncrementalPageDoesNotAdvanceAnchor() async throws {
@@ -193,6 +182,16 @@ private final class QueryScript: HealthIngestHealthKitQuerying {
     ) async throws -> HealthIngestAnchoredPage {
         calls.append((predicate?.predicateFormat, anchor))
         return try result(predicate, anchor)
+    }
+
+    func historicalSamples(
+        type _: HKSampleType,
+        predicate: NSPredicate,
+        limit _: Int,
+        timeout _: TimeInterval
+    ) async throws -> [HKSample] {
+        calls.append((predicate.predicateFormat, nil))
+        return try result(predicate, nil).samples
     }
 
 }

@@ -132,6 +132,110 @@ import Testing
         #expect(NotificationCategoryIdentifier.mealTimeReminder.rawValue == "Trio.mealTimeReminder")
     }
 
+    @Test func mealReminderRecordsMatchTheContractFixtures() throws {
+        let armedAt = Date(timeIntervalSince1970: 1_772_379_000)
+        let noCarb = armedReminder(id: "11111111-1111-4111-8111-111111111111", carbEntryId: nil, at: armedAt)
+        let withCarb = armedReminder(
+            id: "33333333-3333-4333-8333-333333333333",
+            carbEntryId: "22222222-2222-4222-8222-222222222222",
+            at: armedAt
+        )
+        let noCarbRecord = HealthIngestMealReminder.record(noCarb)
+        let withCarbRecord = HealthIngestMealReminder.record(withCarb)
+        let noCarbFixture = try contractFixtureText("meal_reminder_no_carb.json")
+        let withCarbFixture = try contractFixtureText("meal_reminder_with_carb.json")
+        let noCarbCanonical = try canonicalJSON(noCarbFixture)
+        let withCarbCanonical = try canonicalJSON(withCarbFixture)
+
+        // The Trio Tests scheme pins TZ to Europe/Berlin, which is the zone record() stamps.
+        #expect(TimeZone.current.identifier == "Europe/Berlin")
+        #expect(canonical(noCarbRecord) == noCarbCanonical)
+        #expect(canonical(withCarbRecord) == withCarbCanonical)
+        #expect(!noCarbFixture.contains("carbEntryId"))
+        #expect(!noCarbFixture.contains("null"))
+        #expect(withCarbFixture.contains("\"carbEntryId\": \"22222222-2222-4222-8222-222222222222\""))
+        #expect(!withCarbFixture.contains("null"))
+        #expect(!withCarbFixture.contains("\"carbEntryId\": \"\""))
+
+        var blank = noCarb
+        blank.carbEntryId = ""
+        #expect(canonical(HealthIngestMealReminder.record(blank)) == canonical(noCarbRecord))
+    }
+
+    @Test func requeueCurrentSendsTheStoredReminderWithoutInventingACarbLink() throws {
+        let armedAt = Date(timeIntervalSince1970: 1_772_379_000)
+        let missing = armedReminder(id: "11111111-1111-4111-8111-111111111111", carbEntryId: nil, at: armedAt)
+        let expected = canonical(HealthIngestMealReminder.record(missing))
+
+        try requeueCase { directory in
+            try writeReminder(missing, to: directory)
+            return expected
+        }
+        try requeueCase { directory in
+            var empty = missing
+            empty.carbEntryId = ""
+            try writeReminder(empty, to: directory)
+            return expected
+        }
+        try requeueCase { directory in
+            try writeReminder(missing, to: directory, carbNull: true)
+            return expected
+        }
+
+        let linked = armedReminder(
+            id: "33333333-3333-4333-8333-333333333333",
+            carbEntryId: "22222222-2222-4222-8222-222222222222",
+            at: armedAt
+        )
+        try requeueCase { directory in
+            try writeReminder(linked, to: directory)
+            return canonical(HealthIngestMealReminder.record(linked))
+        }
+
+        let emptyDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-requeue-empty-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDirectory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(emptyDirectory)
+        defer {
+            HealthIngestTherapy.useTestDirectory(nil)
+            try? FileManager.default.removeItem(at: emptyDirectory)
+        }
+        HealthIngestMealReminder.resetForTests()
+        HealthIngestMealReminder.requeueCurrent()
+        #expect(HealthIngestTherapy.drain(preferences: .initial).isEmpty)
+    }
+
+    @Test func mappingUpgradeRequeuesTheStoredMealReminder() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-upgrade-reminder-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer {
+            HealthIngestTherapy.useTestDirectory(nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let armedAt = Date(timeIntervalSince1970: 1_772_379_000)
+        let linked = armedReminder(
+            id: "33333333-3333-4333-8333-333333333333",
+            carbEntryId: "22222222-2222-4222-8222-222222222222",
+            at: armedAt
+        )
+        try writeReminder(linked, to: directory)
+        HealthIngestMealReminder.resetForTests()
+
+        let disk = try HealthIngestDisk(directory: directory.appendingPathComponent("uploader", isDirectory: true))
+        disk.saveMappingVersion(9)
+        let uploader = HealthIngestUploader(relaunchFrom: disk, preferences: .initial)
+        await uploader.applyMappingUpgradeIfNeeded()
+
+        try expectReminders(
+            canonical(HealthIngestMealReminder.record(linked)),
+            from: HealthIngestTherapy.drain(preferences: .initial)
+        )
+        #expect(disk.loadMappingVersion() == HealthIngestWire.mappingVersion)
+    }
+
     @Test func mealReminderDoesNotParseADisplaySentence() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("health-ingest-contract-status-\(UUID().uuidString)", isDirectory: true)
@@ -983,6 +1087,83 @@ import Testing
         #expect(HealthIngestType.healthKitTypes.contains(HealthIngestType.hkCarbs))
         #expect(!HealthIngestType.isPriorityLane(HealthIngestType.hkGlucose))
         #expect(HealthIngestType.isPriorityLane(HealthIngestType.glucose))
+    }
+
+    private func armedReminder(id: String, carbEntryId: String?, at: Date) -> HealthIngestMealReminder.State {
+        HealthIngestMealReminder.State(
+            id: UUID(uuidString: id)!,
+            leadMinutes: 15,
+            status: HealthIngestMealReminder.statusArmed,
+            armedAt: at,
+            timerStartAt: nil,
+            scheduledFireAt: nil,
+            firedAt: nil,
+            dismissedAt: nil,
+            eatingNowAt: nil,
+            cancelledAt: nil,
+            firedObserved: false,
+            cancelReason: nil,
+            alarmPath: nil,
+            hasInsulin: false,
+            carbEntryId: carbEntryId,
+            bolusDecisionId: nil
+        )
+    }
+
+    private func contractFixtureText(_ name: String) throws -> String {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("HealthIngest/ContractFixtures/\(name)")
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    private func canonical(_ record: HealthIngestRecord) -> String {
+        HealthIngestCanonicalJSON.string(record.asJSON())
+    }
+
+    private func canonicalJSON(_ text: String) throws -> String {
+        let object = try JSONSerialization.jsonObject(with: Data(text.utf8))
+        return HealthIngestCanonicalJSON.string(HealthIngestJSON(jsonObject: object))
+    }
+
+    private func writeReminder(
+        _ state: HealthIngestMealReminder.State,
+        to directory: URL,
+        carbNull: Bool = false
+    ) throws {
+        var data = try HealthIngestWire.makeEncoder().encode(state)
+        if carbNull {
+            let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+            var copy = object
+            copy["carbEntryId"] = NSNull()
+            data = try JSONSerialization.data(withJSONObject: copy)
+        }
+        try data.write(to: directory.appendingPathComponent("meal-reminder.json"), options: .atomic)
+    }
+
+    private func expectReminders(_ expected: String, from records: [HealthIngestRecord]) throws {
+        let reminders = records.filter { $0.type == HealthIngestType.mealReminder }
+        #expect(!reminders.isEmpty)
+        for reminder in reminders {
+            #expect(canonical(reminder) == expected)
+        }
+    }
+
+    /// Writes one stored reminder, drops the in-memory copy, and checks the requeued row.
+    private func requeueCase(_ prepare: (URL) throws -> String) throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("health-ingest-requeue-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        HealthIngestTherapy.useTestDirectory(directory)
+        defer {
+            HealthIngestTherapy.useTestDirectory(nil)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let expected = try prepare(directory)
+        HealthIngestMealReminder.resetForTests()
+        HealthIngestMealReminder.requeueCurrent()
+        try expectReminders(expected, from: HealthIngestTherapy.drain(preferences: .initial))
     }
 
     private func jsonObject(_ record: HealthIngestRecord) throws -> [String: Any] {

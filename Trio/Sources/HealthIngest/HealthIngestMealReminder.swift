@@ -59,6 +59,17 @@ enum HealthIngestMealReminder {
         return loadLocked()
     }
 
+    /// Puts the reminder stored in meal-reminder.json back on the upload queue.
+    /// Reset and a HealthKit mapping reset call this so a row the server rejected
+    /// is sent again. The carb id is the one that was stored. It is not chosen
+    /// by looking at nearby carb times.
+    static func requeueCurrent() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let state = loadLocked() else { return }
+        publishLocked(state)
+    }
+
     /// Starts a new reminder. A reminder that is still open is marked replaced first.
     @discardableResult static func begin(
         leadMinutes: Int,
@@ -272,7 +283,7 @@ enum HealthIngestMealReminder {
             "cancelReason": state.cancelReason.map { .string($0) },
             "alarmPath": state.alarmPath.map { .string($0) },
             "hasInsulin": .bool(state.hasInsulin),
-            "carbEntryId": state.carbEntryId.map { .string($0) },
+            "carbEntryId": carbEntryIdentifier(state.carbEntryId),
             "bolusDecisionId": state.bolusDecisionId.map { .string($0) }
         ])
         return HealthIngestRecord(
@@ -283,5 +294,12 @@ enum HealthIngestMealReminder {
             tz: HealthIngestTime.zoneIdentifier,
             payload: payload
         )
+    }
+
+    /// A reminder armed with no saved carb entry omits this key.
+    /// Null and "" are rejected, so an empty stored value is left out rather than sent.
+    private static func carbEntryIdentifier(_ value: String?) -> HealthIngestJSON? {
+        guard let value, !value.isEmpty else { return nil }
+        return .string(value)
     }
 }

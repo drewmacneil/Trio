@@ -94,7 +94,10 @@ enum HealthIngestWire {
     /// not copy `profileISF` from `insulinSensitivity`. `autosensRaw`,
     /// `dynamicIsf`, `iobBreakdown`, and `meal` stay on the 40-note ring, so a
     /// resend after that ring drops them omits those keys too. Meal reminder
-    /// rows are new and are not reread from Core Data.
+    /// rows are new and are not reread from Core Data. Reset, and a mapping
+    /// step that resets HealthKit, requeues the one reminder in
+    /// meal-reminder.json. Its carb id is the stored value, or the key is
+    /// omitted when no carb entry was saved. It is not inferred from time.
     /// Profile identity (`activeProfileId`, `activeProfileName`, and `id` on a
     /// profile snapshot, a profile switch, and an effective profile) is the
     /// stored profile row. A row written before that attribute existed has no

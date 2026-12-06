@@ -1,0 +1,14 @@
+{
+  "type": "meal_reminder",
+  "id": "33333333-3333-4333-8333-333333333333",
+  "start": "2026-03-01T15:30:00.000Z",
+  "tz": "Europe/Berlin",
+  "payload": {
+    "leadMinutes": 15,
+    "status": "armed",
+    "armedAt": "2026-03-01T15:30:00.000Z",
+    "firedObserved": false,
+    "hasInsulin": false,
+    "carbEntryId": "22222222-2222-4222-8222-222222222222"
+  }
+}

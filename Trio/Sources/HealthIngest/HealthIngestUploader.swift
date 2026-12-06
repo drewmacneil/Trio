@@ -754,6 +754,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         await queue.dropTypes(HealthIngestType.contractResendTypes)
         health.resetBackfillCursors()
         HealthIngestLoopCapture.requeueStoredProfiles()
+        HealthIngestMealReminder.requeueCurrent()
         disk.saveMappingVersion(HealthIngestWire.mappingVersion)
         let depth = await queue.depth()
         let priorityDepth = await queue.priorityDepth()
@@ -782,6 +783,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
             await queue.dropTypes(HealthIngestType.contractResendTypes)
             health.resetBackfillCursors()
             HealthIngestLoopCapture.requeueStoredProfiles()
+            HealthIngestMealReminder.requeueCurrent()
             if plan.rewindCoreDataDays > 0 {
                 rewindCoreDataRead(days: plan.rewindCoreDataDays)
             }

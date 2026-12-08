@@ -5,7 +5,7 @@ import Testing
 
 @testable import Trio
 
-@Suite("Health ingest wire contract", .serialized) struct HealthIngestContractTests {
+@Suite("Health ingest wire contract", .serialized, .healthIngestReminderIsolation) struct HealthIngestContractTests {
     @Test func queuedWatchEatingNowRequiresMatchingReminderAndPreservesTapTime() throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent("health-ingest-watch-\(UUID().uuidString)", isDirectory: true)

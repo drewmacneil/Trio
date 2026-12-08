@@ -6,7 +6,7 @@ import Testing
 
 @testable import Trio
 
-@Suite("Health Ingest", .serialized) struct HealthIngestTests {
+@Suite("Health Ingest", .serialized, .healthIngestReminderIsolation) struct HealthIngestTests {
     @Test func serviceIsOffUntilEnabled() {
         let preferences = HealthIngestPreferences.initial
         #expect(!preferences.enabled)

@@ -6,7 +6,7 @@ import Testing
 @testable import Trio
 
 /// Logging and an armed meal reminder must not change carb storage, FPU rows, or bolus math.
-@Suite("Health ingest dosing identity", .serialized) struct HealthIngestDosingIdentityTests: Injectable {
+@Suite("Health ingest dosing identity", .serialized, .healthIngestReminderIsolation) struct HealthIngestDosingIdentityTests: Injectable {
     @Injected() var storage: CarbsStorage!
     @Injected() var calculator: BolusCalculationManager!
     let resolver: Resolver

@@ -125,7 +125,9 @@ import Testing
     }
 
     @Test("Can parse mmol/L settings to mg/dL") func testParseSettingsToMgdL() {
-        // Given
+        // Given. BaseFileStorage writes the shared documents preferences file,
+        // which other suites also write while tests run in parallel.
+        let storage = MemoryFileStorage()
         var preferences = Preferences()
         preferences.threshold_setting = 5.5 // mmol/L
         storage.save(preferences, as: OpenAPS.Settings.preferences)
@@ -137,5 +139,60 @@ import Testing
         #expect(wasParsed == true)
         let parsed = storage.retrieve(OpenAPS.Settings.preferences, as: Preferences.self)
         #expect(parsed?.threshold_setting == 100) // default mg/dL value
+    }
+}
+
+/// Keeps `parseOnFileSettingsToMgdL` off the shared documents directory.
+private final class MemoryFileStorage: FileStorage {
+    private var files: [String: Data] = [:]
+
+    func save<Value: JSON>(_ value: Value, as name: String) {
+        files[name] = try? JSONCoding.encoder.encode(value)
+    }
+
+    func saveAsync<Value: JSON>(_ value: Value, as name: String) async {
+        save(value, as: name)
+    }
+
+    func retrieve<Value: JSON>(_ name: String, as type: Value.Type) -> Value? {
+        guard let data = files[name] else { return nil }
+        return try? JSONCoding.decoder.decode(type, from: data)
+    }
+
+    func retrieveAsync<Value: JSON>(_ name: String, as type: Value.Type) async -> Value? {
+        retrieve(name, as: type)
+    }
+
+    func retrieveRaw(_ name: String) -> RawJSON? {
+        guard let data = files[name] else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    func retrieveRawAsync(_ name: String) async -> RawJSON? {
+        retrieveRaw(name)
+    }
+
+    func append<Value: JSON>(_: Value, to _: String) {}
+
+    func append<Value: JSON>(_: [Value], to _: String) {}
+
+    func append<Value: JSON, T: Equatable>(_: Value, to _: String, uniqBy _: KeyPath<Value, T>) {}
+
+    func append<Value: JSON, T: Equatable>(_: [Value], to _: String, uniqBy _: KeyPath<Value, T>) {}
+
+    func remove(_ name: String) {
+        files[name] = nil
+    }
+
+    func rename(_ name: String, to newName: String) {
+        files[newName] = files.removeValue(forKey: name)
+    }
+
+    func transaction(_ exec: (FileStorage) -> Void) {
+        exec(self)
+    }
+
+    func urlFor(file _: String) -> URL? {
+        nil
     }
 }

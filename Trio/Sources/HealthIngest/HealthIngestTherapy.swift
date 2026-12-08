@@ -106,10 +106,12 @@ enum HealthIngestTherapy {
         sensorWasWarmup = false
         pendingClaims = []
         HealthIngestLiveCGM.discardCachedStore()
-        HealthIngestMealReminder.resetForTests()
         beforeDiskRead = nil
         afterLoad = nil
         lock.unlock()
+        // begin() holds the reminder lock and then waits for this lock. Reset the
+        // reminder only after release so those two test helpers cannot deadlock.
+        HealthIngestMealReminder.resetForTests()
         // Capture setup syncs queues that performAndWait on Core Data. The therapy
         // lock must not be held across that wait.
         HealthIngestLoopCapture.useTestDirectory(url)

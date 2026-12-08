@@ -72,7 +72,9 @@ import Testing
         }
         print("10 000 debug calls took \(elapsed)")
         #expect(records.count == 10000)
-        #expect(elapsed < .milliseconds(500))
+        // Loosened on this fork because shared CI contends for CPU.
+        // Two seconds still fails if debug logging becomes about ten times slower.
+        #expect(elapsed < .seconds(2))
     }
 
     @Test("In-memory sink keeps only the newest records") func testRingBuffer() {

@@ -5246,6 +5246,7 @@ import Testing
             HealthIngestType.hkGlucose: "Apple Health glucose",
             HealthIngestType.hkInsulin: "Apple Health insulin",
             HealthIngestType.hkCarbs: "Apple Health carbs",
+            HealthIngestType.hkBackfillPage: "HealthKit backfill page",
             HealthIngestType.deletion: "deletion",
             HealthIngestType.cgmEvent: "CGM event",
             HealthIngestType.mealReminder: "meal reminder",

@@ -88,7 +88,8 @@ struct HealthIngestTypeBackfillState: Codable, Equatable {
     /// Seconds the next page reads. Nil uses the type's default chunk.
     /// Files written before this field existed omit it and keep that default.
     var chunkSeconds: TimeInterval? = nil
-    /// Successful pages in a row at `chunkSeconds`. Nil is zero. A timeout clears it.
+    /// Successful pages in a row at `chunkSeconds`. Nil is zero. A real timeout clears it.
+    /// Every saved page counts, including one that advances inside the window.
     var consecutiveSuccesses: Int? = nil
     /// Failed reads in a row. Nil is zero. A successful page clears it.
     var consecutiveFailures: Int? = nil
@@ -426,6 +427,7 @@ enum HealthIngestBackfillRead {
 
 /// How far a timed-out backfill page shrinks, and how a run of successes grows it back.
 /// Every type uses this. The floor and the grow rule do not depend on the record type.
+/// A page that did not time out grows the span, whether or not it finished the window.
 enum HealthIngestBackfillChunk {
     /// Shortest span a timeout may request. A page that still times out stays here and retries.
     static let floor: TimeInterval = 15 * 60
@@ -520,6 +522,78 @@ enum HealthIngestHistoricalCursor {
         let next = Date(timeIntervalSinceReferenceDate: last.timeIntervalSinceReferenceDate.nextUp)
         if next <= cursor || next >= windowEnd { return .finishedWindow }
         return .advance(next)
+    }
+}
+
+/// How many historical pages one pass may read, and when a background pass should stop.
+enum HealthIngestPassBudget {
+    /// Historical pages one background pass may start. At most one page per type.
+    static let backgroundBackfillPages = 3
+    /// Rows in one background HealthKit page. Foreground stays on its own limit.
+    static let backgroundPageRowCap = 250
+    static let foregroundBackfillPages = 4
+    /// Leave this much background time before starting another historical page.
+    static let backgroundTimeReserve: TimeInterval = 8
+
+    /// The first page of a pass always starts. Later background pages wait for reserve time.
+    static func allowsAnotherHistoricalPage(
+        appState: HealthIngestBackfillPageRecord.AppState,
+        pagesStarted: Int,
+        remaining: TimeInterval
+    ) -> Bool {
+        guard appState == .background, pagesStarted > 0 else { return true }
+        return remaining >= backgroundTimeReserve
+    }
+}
+
+/// Active time for a HealthKit query timeout. A frozen or backgrounded wait is not a timeout
+/// that shrinks the chunk: wall-clock sleep includes time the process was not running.
+enum HealthIngestQueryTiming {
+    static let slice: TimeInterval = 0.25
+    static let sliceNanoseconds: UInt64 = 250_000_000
+    /// A slice this much longer than intended means the process was frozen.
+    static let suspensionSlack: TimeInterval = 1
+
+    struct Slice: Equatable {
+        var intended: TimeInterval
+        var wall: TimeInterval
+        var backgrounded: Bool
+    }
+
+    struct Budget: Equatable {
+        var active: TimeInterval = 0
+        var suspended = false
+        var backgrounded = false
+    }
+
+    static func fold(_ budget: Budget, _ slice: Slice) -> Budget {
+        var next = budget
+        if slice.wall > slice.intended + suspensionSlack {
+            next.suspended = true
+            return next
+        }
+        if slice.backgrounded {
+            next.backgrounded = true
+        }
+        next.active += min(max(slice.wall, 0), slice.intended + suspensionSlack)
+        return next
+    }
+
+    /// The query has used its active budget. Suspension alone does not stop it.
+    static func shouldStop(_ budget: Budget, limit: TimeInterval) -> Bool {
+        budget.active >= limit
+    }
+
+    /// Shrink only for a foreground query that actually ran for the whole budget.
+    static func shouldShrink(_ budget: Budget, limit: TimeInterval) -> Bool {
+        shouldStop(budget, limit: limit) && !budget.suspended && !budget.backgrounded
+    }
+}
+
+enum HealthIngestProcessActivity {
+    /// True when this process is not the foreground app. Tests can replace it.
+    static var isBackgrounded: @Sendable () async -> Bool = {
+        await MainActor.run { UIApplication.shared.applicationState != .active }
     }
 }
 
@@ -626,6 +700,13 @@ final class HealthIngestHealthKitReader {
     var protectedDataOverride: Bool?
     /// Nil uses the clock. Tests pin the reader's "now".
     var backfillStateNow: Date?
+    /// Foreground unless the uploader is on the background budget. Tests set this.
+    var backfillAppState: HealthIngestBackfillPageRecord.AppState = .foreground
+    /// Remaining iOS background time. The default reads the device. Tests pin it.
+    var backgroundTimeRemaining: @Sendable () async -> TimeInterval = {
+        await MainActor.run { UIApplication.shared.backgroundTimeRemaining }
+    }
+    private var pageLogRecords: [HealthIngestRecord] = []
     private var now: Date { backfillStateNow ?? Date() }
 
     init(store: HKHealthStore, disk: HealthIngestDisk, queries: HealthIngestHealthKitQuerying? = nil) {
@@ -788,10 +869,11 @@ final class HealthIngestHealthKitReader {
     }
 
     /// One page from the oldest pending type, then the next. Each type gets at most
-    /// one successful page per call, so a type still at the window start is not
-    /// stuck behind an earlier type. A failed page does not count toward `maxPages`
-    /// and that type is skipped for the rest of the call. The cursor advances only
-    /// after the page went to `sink`. A failed or locked read leaves it where it is.
+    /// one page per call, so a lagging type cannot take the whole pass. A failed page
+    /// does not count toward `maxPages` and that type is skipped for the rest of the
+    /// call. The cursor advances only after the page went to `sink`. A failed or locked
+    /// read leaves it where it is. A background pass stops when little background time
+    /// is left, before it starts another page.
     func backfill(
         preferences: HealthIngestPreferences,
         pageLimit: Int,
@@ -806,9 +888,26 @@ final class HealthIngestHealthKitReader {
         var errors: [HealthIngestFailure] = []
         var skipping: Set<String> = []
         var pages = 0
+        var attempts = 0
         while pages < maxPages, !Task.isCancelled {
+            if backfillAppState == .background, attempts > 0 {
+                let remaining = await backgroundTimeRemaining()
+                if !HealthIngestPassBudget.allowsAnotherHistoricalPage(
+                    appState: backfillAppState,
+                    pagesStarted: attempts,
+                    remaining: remaining
+                ) {
+                    break
+                }
+            }
             guard let kind = nextBackfillKind(preferences: preferences, skipping: skipping) else { break }
-            if let failure = await backfillOnePage(kind: kind, limit: pageLimit, sink: durableSink) {
+            attempts += 1
+            if let failure = await backfillOnePage(
+                kind: kind,
+                limit: pageLimit,
+                pagesThisPass: attempts,
+                sink: durableSink
+            ) {
                 errors.append(failure)
                 if failure.kind == .paused {
                     return errors
@@ -820,6 +919,15 @@ final class HealthIngestHealthKitReader {
             }
         }
         return errors
+    }
+
+    /// Page records collected during the last `backfill` call. The uploader sends them.
+    func drainBackfillPageLogs() -> [HealthIngestRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let records = pageLogRecords
+        pageLogRecords.removeAll()
+        return records
     }
 
     /// Oldest pending cursor first. Ties keep `readTypes` order.
@@ -915,16 +1023,31 @@ final class HealthIngestHealthKitReader {
     /// A sorted date-bounded page. An empty page ends the window. A full page moves
     /// the date cursor only as far as the samples that were read, so one instant
     /// cannot pin the cursor and a timeout can shrink the next window.
-    private func backfillOnePage(kind: SampleKind, limit: Int, sink: PageSink) async -> HealthIngestFailure? {
+    private func backfillOnePage(
+        kind: SampleKind,
+        limit: Int,
+        pagesThisPass: Int,
+        sink: PageSink
+    ) async -> HealthIngestFailure? {
         guard let read = historicalRead(recordType: kind.recordType) else { return nil }
         let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
         if read.cursor >= read.end {
             saveHistoricalPage(recordType: kind.recordType, read: read, count: 0, step: .finishedWindow)
+            noteBackfillPage(
+                recordType: kind.recordType,
+                read: read,
+                rows: 0,
+                step: .finishedWindow,
+                outcome: .ok,
+                queryMs: 0,
+                pagesThisPass: pagesThisPass
+            )
             return nil
         }
         let pageLimit = historicalLimit(recordType: kind.recordType, requested: limit)
         let predicate = HKQuery.predicateForSamples(withStart: read.cursor, end: read.end, options: .strictStartDate)
         let window = ReadWindow(start: read.cursor, end: read.end, timeout: spec.timeout, chunk: read.chunk)
+        let queryStarted = Date()
         do {
             let fetched = try await queries.historicalSamples(
                 type: kind.sampleType,
@@ -932,6 +1055,7 @@ final class HealthIngestHealthKitReader {
                 limit: pageLimit,
                 timeout: spec.timeout
             )
+            let queryMs = Self.milliseconds(since: queryStarted)
             if await deviceCanReadProtectedData() == false {
                 throw Self.lockedReadError
             }
@@ -944,27 +1068,112 @@ final class HealthIngestHealthKitReader {
             let records = autoreleasepool {
                 page.compactMap { Self.map($0, kind: kind) }
             }
-            if !records.isEmpty, await !sink(records) {
-                return Self.queueWriteFailure()
-            }
             let step = HealthIngestHistoricalCursor.step(
                 cursor: read.cursor,
                 windowEnd: read.end,
                 starts: page.map(\.startDate),
                 limit: pageLimit
             )
+            if !records.isEmpty, await !sink(records) {
+                noteBackfillPage(
+                    recordType: kind.recordType,
+                    read: read,
+                    rows: page.count,
+                    step: step,
+                    outcome: .queueWrite,
+                    queryMs: queryMs,
+                    pagesThisPass: pagesThisPass
+                )
+                return Self.queueWriteFailure()
+            }
             saveHistoricalPage(recordType: kind.recordType, read: read, count: page.count, step: step)
+            noteBackfillPage(
+                recordType: kind.recordType,
+                read: read,
+                rows: page.count,
+                step: step,
+                outcome: .ok,
+                queryMs: queryMs,
+                pagesThisPass: pagesThisPass
+            )
             return nil
         } catch {
+            let queryMs = Self.milliseconds(since: queryStarted)
             if Self.wasCancelled(error) { return nil }
-            return recordReadError(
+            if let timeout = error as? HealthIngestQueryTimeout, !timeout.shrinksChunk {
+                noteBackfillPage(
+                    recordType: kind.recordType,
+                    read: read,
+                    rows: 0,
+                    step: nil,
+                    outcome: .timeout,
+                    queryMs: queryMs,
+                    pagesThisPass: pagesThisPass
+                )
+                return nil
+            }
+            let failure = recordReadError(
                 recordType: kind.recordType,
                 mode: .backfill,
                 error: error,
                 window: window,
                 historical: read
             )
+            if HealthIngestProtectedData.isDatabaseInaccessible(error) {
+                noteBackfillPage(
+                    recordType: kind.recordType,
+                    read: read,
+                    rows: 0,
+                    step: nil,
+                    outcome: .locked,
+                    queryMs: queryMs,
+                    pagesThisPass: pagesThisPass
+                )
+            } else if error is HealthIngestQueryTimeout {
+                noteBackfillPage(
+                    recordType: kind.recordType,
+                    read: read,
+                    rows: 0,
+                    step: nil,
+                    outcome: .timeout,
+                    queryMs: queryMs,
+                    pagesThisPass: pagesThisPass
+                )
+            }
+            return failure
         }
+    }
+
+    private func noteBackfillPage(
+        recordType: String,
+        read: HistoricalRead,
+        rows: Int,
+        step: HealthIngestHistoricalCursor.Step?,
+        outcome: HealthIngestBackfillPageRecord.Outcome,
+        queryMs: Int,
+        pagesThisPass: Int
+    ) {
+        let record = HealthIngestBackfillPageRecord.make(
+            HealthIngestBackfillPageRecord.Event(
+                sampleType: recordType,
+                chunkSeconds: read.chunk,
+                windowStart: read.cursor,
+                windowEnd: read.end,
+                rows: rows,
+                step: step.map { HealthIngestBackfillPageRecord.Step($0) },
+                outcome: outcome,
+                queryMs: queryMs,
+                appState: backfillAppState,
+                pagesThisPass: pagesThisPass
+            )
+        )
+        lock.lock()
+        pageLogRecords.append(record)
+        lock.unlock()
+    }
+
+    private static func milliseconds(since start: Date) -> Int {
+        max(0, Int((Date().timeIntervalSince(start) * 1000).rounded()))
     }
 
     private struct ReadWindow {
@@ -1041,21 +1250,22 @@ final class HealthIngestHealthKitReader {
             } else if state.readThroughNow != true {
                 state.coveredUntil = max(state.coveredUntil ?? cursor, cursor)
             }
-            if finishedWindow {
-                let spec = HealthIngestBackfillRead.spec(for: recordType)
-                let grown = HealthIngestBackfillChunk.succeeded(
-                    current: HealthIngestBackfillChunk.clamped(state.chunkSeconds, defaultChunk: spec.chunk),
-                    successes: state.consecutiveSuccesses ?? 0,
-                    defaultChunk: spec.chunk
-                )
-                if grown.chunk >= spec.chunk {
-                    state.chunkSeconds = nil
-                    state.consecutiveSuccesses = nil
-                } else {
-                    state.chunkSeconds = grown.chunk
-                    state.consecutiveSuccesses = grown.successes
-                }
-            }
+        }
+        // A saved page is a success even when the cursor only advanced inside the
+        // window. Waiting for `.finishedWindow` left a shrunk span in place whenever
+        // the next page still had rows.
+        let spec = HealthIngestBackfillRead.spec(for: recordType)
+        let grown = HealthIngestBackfillChunk.succeeded(
+            current: HealthIngestBackfillChunk.clamped(state.chunkSeconds, defaultChunk: spec.chunk),
+            successes: state.consecutiveSuccesses ?? 0,
+            defaultChunk: spec.chunk
+        )
+        if grown.chunk >= spec.chunk {
+            state.chunkSeconds = nil
+            state.consecutiveSuccesses = nil
+        } else {
+            state.chunkSeconds = grown.chunk
+            state.consecutiveSuccesses = grown.successes
         }
         states[recordType] = state
         persistLocked()
@@ -1748,7 +1958,11 @@ enum HealthIngestHealthMapping {
 /// Times out and cancels a HealthKit query without resuming its continuation twice.
 /// A TaskGroup around the query would still wait for the query task on exit, so
 /// the timeout lives here and `store.stop` plus a one-shot resume unblock the caller.
-struct HealthIngestQueryTimeout: Error {}
+struct HealthIngestQueryTimeout: Error, Equatable {
+    /// False when the app was suspended or backgrounded during the query.
+    /// The chunk is left alone so a frozen wait cannot shrink it.
+    var shrinksChunk: Bool = true
+}
 
 private final class HealthKitQueryGate<Value>: @unchecked Sendable {
     private let lock = NSLock()
@@ -1788,12 +2002,29 @@ private final class HealthKitQueryGate<Value>: @unchecked Sendable {
 
     func startTimeout(seconds: TimeInterval) {
         let task = Task { [weak self] in
-            do {
-                try await Task.sleep(nanoseconds: UInt64(seconds * 1_000_000_000))
-            } catch {
+            var budget = HealthIngestQueryTiming.Budget()
+            while !Task.isCancelled {
+                let backgrounded = await HealthIngestProcessActivity.isBackgrounded()
+                let started = Date()
+                do {
+                    try await Task.sleep(nanoseconds: HealthIngestQueryTiming.sliceNanoseconds)
+                } catch {
+                    return
+                }
+                budget = HealthIngestQueryTiming.fold(
+                    budget,
+                    HealthIngestQueryTiming.Slice(
+                        intended: HealthIngestQueryTiming.slice,
+                        wall: Date().timeIntervalSince(started),
+                        backgrounded: backgrounded
+                    )
+                )
+                guard HealthIngestQueryTiming.shouldStop(budget, limit: seconds) else { continue }
+                self?.finish(.failure(HealthIngestQueryTimeout(
+                    shrinksChunk: HealthIngestQueryTiming.shouldShrink(budget, limit: seconds)
+                )))
                 return
             }
-            self?.finish(.failure(HealthIngestQueryTimeout()))
         }
         lock.lock()
         if finished {

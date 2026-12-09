@@ -224,6 +224,8 @@ enum HealthIngestType {
     static let hkInsulin = "hk_insulin"
     /// Apple Health dietary carbohydrates. Not Trio's `carbs` records.
     static let hkCarbs = "hk_carbs"
+    /// One historical HealthKit page. Analysis reads this; it is not a Health sample.
+    static let hkBackfillPage = "hk_backfill_page"
     static let deletion = "deletion"
     static let cgmEvent = "cgm_event"
     static let mealReminder = "meal_reminder"
@@ -276,6 +278,7 @@ enum HealthIngestType {
         case hkGlucose: return "Apple Health glucose"
         case hkInsulin: return "Apple Health insulin"
         case hkCarbs: return "Apple Health carbs"
+        case hkBackfillPage: return "HealthKit backfill page"
         case deletion: return "Deletion"
         case cgmEvent: return "CGM event"
         case mealReminder: return "Meal reminder"
@@ -301,6 +304,7 @@ enum HealthIngestType {
         exerciseMinutes,
         glucose,
         heartRate,
+        hkBackfillPage,
         hkCarbs,
         hkGlucose,
         hkInsulin,
@@ -321,6 +325,118 @@ enum HealthIngestType {
         tzChange,
         workout
     ]
+}
+
+/// One historical HealthKit page, uploaded on the same lane as other analysis events
+/// (`loop_stat`, `tz_change`). Field names and enum values are the wire contract.
+enum HealthIngestBackfillPageRecord {
+    static let deviceFileName = "hk-backfill-page-log.json"
+    /// On-device fallback when the upload queue cannot take the record.
+    static let deviceCap = 200
+
+    enum Field {
+        static let recordType = "recordType"
+        static let chunkSeconds = "chunkSeconds"
+        static let windowStart = "windowStart"
+        static let windowEnd = "windowEnd"
+        static let rows = "rows"
+        static let step = "step"
+        static let outcome = "outcome"
+        static let queryMs = "queryMs"
+        static let appState = "appState"
+        static let pagesThisPass = "pagesThisPass"
+    }
+
+    enum Step: String, Equatable, CaseIterable {
+        case finishedWindow
+        case advance
+        case reread
+        case largerPage
+
+        init(_ step: HealthIngestHistoricalCursor.Step) {
+            switch step {
+            case .finishedWindow: self = .finishedWindow
+            case .advance: self = .advance
+            case .reread: self = .reread
+            case .largerPage: self = .largerPage
+            }
+        }
+    }
+
+    enum Outcome: String, Equatable, CaseIterable {
+        case ok
+        case timeout
+        case locked
+        case queueWrite
+    }
+
+    enum AppState: String, Equatable, CaseIterable {
+        case foreground
+        case background
+    }
+
+    struct Event: Equatable {
+        var sampleType: String
+        var chunkSeconds: TimeInterval
+        var windowStart: Date
+        var windowEnd: Date
+        var rows: Int
+        var step: Step?
+        var outcome: Outcome
+        var queryMs: Int
+        var appState: AppState
+        var pagesThisPass: Int
+        var id: UUID = UUID()
+    }
+
+    static func make(_ event: Event) -> HealthIngestRecord {
+        HealthIngestRecord(
+            type: HealthIngestType.hkBackfillPage,
+            id: "hk-backfill-page:\(event.sampleType):\(HealthIngestTime.string(from: event.windowStart)):\(event.id.uuidString)",
+            start: event.windowStart,
+            end: event.windowEnd,
+            tz: HealthIngestTime.zoneIdentifier,
+            payload: payload(event)
+        )
+    }
+
+    static func payload(_ event: Event) -> HealthIngestJSON {
+        .object([
+            Field.recordType: .string(event.sampleType),
+            Field.chunkSeconds: .number(event.chunkSeconds),
+            Field.windowStart: .string(HealthIngestTime.string(from: event.windowStart)),
+            Field.windowEnd: .string(HealthIngestTime.string(from: event.windowEnd)),
+            Field.rows: .number(Double(event.rows)),
+            Field.step: event.step.map { .string($0.rawValue) } ?? .null,
+            Field.outcome: .string(event.outcome.rawValue),
+            Field.queryMs: .number(Double(event.queryMs)),
+            Field.appState: .string(event.appState.rawValue),
+            Field.pagesThisPass: .number(Double(event.pagesThisPass))
+        ])
+    }
+
+    /// Writes the same JSON the uploader would send. Keeps the newest `deviceCap` rows.
+    static func storeOnDevice(_ records: [HealthIngestRecord], directory: URL) {
+        guard !records.isEmpty else { return }
+        let url = directory.appendingPathComponent(deviceFileName)
+        var existing: [HealthIngestJSON] = []
+        if let data = try? Data(contentsOf: url),
+           let object = try? JSONSerialization.jsonObject(with: data) as? [Any]
+        {
+            existing = object.map { HealthIngestJSON(jsonObject: $0) }
+        }
+        existing.append(contentsOf: records.map { $0.asJSON() })
+        if existing.count > deviceCap {
+            existing.removeFirst(existing.count - deviceCap)
+        }
+        let text = HealthIngestCanonicalJSON.string(.array(existing))
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            try text.write(to: url, atomically: true, encoding: .utf8)
+        } catch let writeError {
+            warning(.healthKit, text, error: writeError)
+        }
+    }
 }
 
 enum HealthIngestTime {

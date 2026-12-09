@@ -72,7 +72,8 @@ enum HealthIngestCategory: String, CaseIterable, Identifiable, Codable {
                 HealthIngestType.loopCycle,
                 HealthIngestType.loopStat,
                 HealthIngestType.effectiveProfile,
-                HealthIngestType.tzChange
+                HealthIngestType.tzChange,
+                HealthIngestType.hkBackfillPage
             ]
         case .profilesAndSettings: return [
                 HealthIngestType.profileSnapshot,

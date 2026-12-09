@@ -510,23 +510,27 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         var diabetesChunk: TimeInterval
         var minDiabetesInterval: TimeInterval
 
+        var appState: HealthIngestBackfillPageRecord.AppState
+
         static let foreground = Budget(
             hkPageLimit: 500,
-            backfillPages: 4,
+            backfillPages: HealthIngestPassBudget.foregroundBackfillPages,
             incrementalPages: 2,
             flushBatches: 8,
             backlogHighWater: HealthIngestBacklog.foregroundHighWater,
             diabetesChunk: 2 * 24 * 3600,
-            minDiabetesInterval: 0
+            minDiabetesInterval: 0,
+            appState: .foreground
         )
         static let background = Budget(
-            hkPageLimit: 250,
-            backfillPages: 1,
+            hkPageLimit: HealthIngestPassBudget.backgroundPageRowCap,
+            backfillPages: HealthIngestPassBudget.backgroundBackfillPages,
             incrementalPages: 1,
             flushBatches: 2,
             backlogHighWater: HealthIngestBacklog.backgroundHighWater,
             diabetesChunk: 24 * 3600,
-            minDiabetesInterval: 600
+            minDiabetesInterval: 600,
+            appState: .background
         )
     }
 
@@ -1280,6 +1284,21 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         }
     }
 
+    /// Sends `hk_backfill_page` on the existing event lane. A queue miss stays on device
+    /// as the same JSON, so the page is still measurable.
+    private func uploadBackfillPageLogs(
+        health: HealthIngestHealthKitReader,
+        queue: HealthIngestQueue,
+        disk: HealthIngestDisk
+    ) async {
+        let logs = health.drainBackfillPageLogs()
+        guard !logs.isEmpty else { return }
+        let saved = await queue.enqueuePage(logs)
+        if !saved.succeeded {
+            HealthIngestBackfillPageRecord.storeOnDevice(logs, directory: disk.directory)
+        }
+    }
+
     private func collectAndSend() async {
         guard let queue = try? prepare(), let disk, let health else { return }
         let prefs = currentPreferences()
@@ -1431,6 +1450,10 @@ final class HealthIngestUploader: ObservableObject, Injectable {
         if healthPolicy.readHealthKit, !Task.isCancelled {
             attemptedHealthRead = true
             if health.hasPendingBackfill(preferences: prefs) {
+                health.backfillAppState = budget.appState
+                health.backgroundTimeRemaining = {
+                    await MainActor.run { UIApplication.shared.backgroundTimeRemaining }
+                }
                 healthReadMessages.append(
                     contentsOf: await health.backfill(
                         preferences: prefs,
@@ -1441,6 +1464,7 @@ final class HealthIngestUploader: ObservableObject, Injectable {
                         }
                     )
                 )
+                await uploadBackfillPageLogs(health: health, queue: queue, disk: disk)
             }
             let locked = healthReadMessages.contains(where: { $0.kind == .paused })
             if !Task.isCancelled, !locked {

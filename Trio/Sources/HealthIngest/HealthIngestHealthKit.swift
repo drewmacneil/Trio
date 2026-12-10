@@ -96,6 +96,10 @@ struct HealthIngestTypeBackfillState: Codable, Equatable {
     var notBefore: Date? = nil
     var activeChunk: HealthIngestBackfillChunkCursor? = nil
     var cursorSeconds: TimeInterval? = nil
+    /// Sample ids already emitted at `cursor`. The next page drops them so a capped
+    /// read can start at that instant again without duplicating those rows or
+    /// skipping another sample that shares the instant. Nil after a strict advance.
+    var boundarySampleIDs: [String]? = nil
 
     var exactCursor: Date? { cursorSeconds.map(Date.init(timeIntervalSinceReferenceDate:)) ?? cursor }
 }
@@ -425,18 +429,30 @@ enum HealthIngestBackfillRead {
     }
 }
 
-/// How far a timed-out backfill page shrinks, and how a run of successes grows it back.
-/// Every type uses this. The floor and the grow rule do not depend on the record type.
-/// A page that did not time out grows the span, whether or not it finished the window.
+/// How far a backfill page shrinks or grows its next window.
+/// Every type uses this. The floor, the slow-query line, and the grow rule do not
+/// depend on the record type. The ceiling is at least a week, and never shorter
+/// than the type's own default.
 enum HealthIngestBackfillChunk {
-    /// Shortest span a timeout may request. A page that still times out stays here and retries.
+    /// Shortest span a shrink may request. A page that still times out stays here and retries.
     static let floor: TimeInterval = 15 * 60
-    /// Successful pages at the current span before that span doubles, up to the type default.
+    /// Longest span a type may grow to, unless its default is already longer.
+    static let maxSpan: TimeInterval = 7 * 24 * 3600
+    /// Sparse fast pages in a row before the span doubles.
     static let successesBeforeGrow = 2
+    /// A page under this fraction of the row cap is sparse enough to grow.
+    /// 0.6 covers a glucose page of about 134 rows against the 250-row background cap.
+    static let growRowFraction = 0.6
+    /// A finished page at least this slow shrinks, even though it did not time out.
+    static let slowQuery: TimeInterval = 30
+
+    static func ceiling(defaultChunk: TimeInterval) -> TimeInterval {
+        max(defaultChunk, maxSpan)
+    }
 
     static func clamped(_ stored: TimeInterval?, defaultChunk: TimeInterval) -> TimeInterval {
         guard let stored, stored > 0 else { return defaultChunk }
-        return min(defaultChunk, max(floor, stored))
+        return min(ceiling(defaultChunk: defaultChunk), max(floor, stored))
     }
 
     /// Half of `current`, but not shorter than `floor`.
@@ -449,18 +465,41 @@ enum HealthIngestBackfillChunk {
         var successes: Int
     }
 
-    /// A success at the default leaves the span there. Below the default, the span
-    /// doubles once `successesBeforeGrow` pages have succeeded, and the streak restarts.
-    static func succeeded(current: TimeInterval, successes: Int, defaultChunk: TimeInterval) -> Grown {
-        let capped = min(max(current, floor), defaultChunk)
-        if capped >= defaultChunk {
-            return Grown(chunk: defaultChunk, successes: 0)
+    /// A capped page or a slow page halves the span and clears the grow streak.
+    /// A page under `growRowFraction` of the cap whose query was under `slowQuery`
+    /// counts toward doubling, up to `ceiling`. A window shorter than the chunk,
+    /// cut off by the bound, keeps the span and the streak: it did not sample a
+    /// full chunk. Anything between holds the span and clears the streak.
+    static func adjusted(
+        current: TimeInterval,
+        successes: Int,
+        rows: Int,
+        limit: Int,
+        querySeconds: TimeInterval,
+        capped: Bool,
+        defaultChunk: TimeInterval,
+        clipped: Bool = false
+    ) -> Grown {
+        let ceiling = ceiling(defaultChunk: defaultChunk)
+        let span = min(max(current, floor), ceiling)
+        if capped || querySeconds >= slowQuery {
+            return Grown(chunk: shrink(span), successes: 0)
+        }
+        if clipped {
+            return Grown(chunk: span, successes: successes)
+        }
+        let roomy = limit > 0 && Double(rows) < Double(limit) * growRowFraction
+        guard roomy else {
+            return Grown(chunk: span, successes: 0)
+        }
+        if span >= ceiling {
+            return Grown(chunk: ceiling, successes: 0)
         }
         let next = successes + 1
         guard next >= successesBeforeGrow else {
-            return Grown(chunk: capped, successes: next)
+            return Grown(chunk: span, successes: next)
         }
-        return Grown(chunk: min(defaultChunk, capped * 2), successes: 0)
+        return Grown(chunk: min(ceiling, span * 2), successes: 0)
     }
 }
 
@@ -485,37 +524,58 @@ enum HealthIngestBackfillPage {
 }
 
 /// Where the date cursor goes after one sorted page inside a bounded window.
-/// A full page does not jump to the window end. A page filled by one instant
-/// asks for a larger page before that instant is left behind.
+/// A full page does not jump to the window end. It resumes at the last sample's
+/// start, skipping ids already emitted there, so a tie at that instant is neither
+/// dropped nor uploaded again. A page filled by one instant asks for a larger page
+/// before that instant is left behind.
 enum HealthIngestHistoricalCursor {
     /// Largest page requested when one instant fills the caller's page.
     static let tiePageCap = 2_000
 
+    struct Mark: Equatable {
+        var start: Date
+        var id: String
+    }
+
     enum Step: Equatable {
         /// No sample starts in `[cursor, windowEnd)`.
         case finishedWindow
-        /// The next page includes this instant again. Earlier instants are done.
-        case reread(Date)
+        /// The next page includes this instant again and drops `seen` ids. Earlier instants are done.
+        case reread(Date, seen: [String])
         /// The next page starts at this instant. It is strictly after the page that was read.
         case advance(Date)
         /// The page was one instant and still filled `limit`. Ask for `Int` samples next.
-        case largerPage(Int)
+        /// `seen` are the ids already emitted while the cursor stays put.
+        case largerPage(Int, seen: [String])
     }
 
-    static func step(cursor: Date, windowEnd: Date, starts: [Date], limit: Int) -> Step {
+    /// `samples` are sorted by start date, earliest first, and are the rows HealthKit
+    /// returned before ids already emitted were removed. A short page has every row
+    /// in the window, so the next query starts strictly after the last start. A full
+    /// page may have been cut inside the last instant, so the next query starts at
+    /// that instant and skips the ids returned there.
+    static func step(
+        cursor: Date,
+        windowEnd: Date,
+        samples: [Mark],
+        limit: Int,
+        alreadySeen: [String] = []
+    ) -> Step {
         let capped = min(max(limit, 1), tiePageCap)
-        guard let last = starts.last else { return .finishedWindow }
-        if starts.count < capped {
-            return advance(past: last, cursor: cursor, windowEnd: windowEnd)
+        guard let last = samples.last else { return .finishedWindow }
+        if samples.count < capped {
+            return advance(past: last.start, cursor: cursor, windowEnd: windowEnd)
         }
-        guard let first = starts.first, first < last, last > cursor else {
+        guard let first = samples.first, first.start < last.start, last.start > cursor else {
             let enlarged = min(tiePageCap, capped * 2)
+            let seen = unique(alreadySeen + samples.map(\.id))
             if enlarged > capped {
-                return .largerPage(enlarged)
+                return .largerPage(enlarged, seen: seen)
             }
-            return advance(past: last, cursor: cursor, windowEnd: windowEnd)
+            return advance(past: last.start, cursor: cursor, windowEnd: windowEnd)
         }
-        return .reread(last)
+        let seen = unique(samples.filter { $0.start == last.start }.map(\.id))
+        return .reread(last.start, seen: seen)
     }
 
     private static func advance(past last: Date, cursor: Date, windowEnd: Date) -> Step {
@@ -523,12 +583,20 @@ enum HealthIngestHistoricalCursor {
         if next <= cursor || next >= windowEnd { return .finishedWindow }
         return .advance(next)
     }
+
+    private static func unique(_ ids: [String]) -> [String] {
+        Array(Set(ids)).sorted()
+    }
 }
 
 /// How many historical pages one pass may read, and when a background pass should stop.
 enum HealthIngestPassBudget {
-    /// Historical pages one background pass may start. At most one page per type.
-    static let backgroundBackfillPages = 3
+    /// Historical pages one background pass may start. At most one page per type,
+    /// so a lagging type cannot take the pass. The pass also stops when less than
+    /// `backgroundTimeReserve` remains, which keeps a slow query from filling this
+    /// cap. Five pages of 250 rows leave room for one background incremental page
+    /// under the 1500-row pause.
+    static let backgroundBackfillPages = 5
     /// Rows in one background HealthKit page. Foreground stays on its own limit.
     static let backgroundPageRowCap = 250
     static let foregroundBackfillPages = 4
@@ -792,7 +860,8 @@ final class HealthIngestHealthKitReader {
                 readThroughNow: read.readThroughNow,
                 chunkSeconds: state.chunkSeconds,
                 consecutiveSuccesses: state.consecutiveSuccesses,
-                cursorSeconds: read.cursor.timeIntervalSinceReferenceDate
+                cursorSeconds: read.cursor.timeIntervalSinceReferenceDate,
+                boundarySampleIDs: state.exactCursor == read.cursor ? state.boundarySampleIDs : nil
             )
             untils[kind.recordType] = read.until
         }
@@ -1032,7 +1101,16 @@ final class HealthIngestHealthKitReader {
         guard let read = historicalRead(recordType: kind.recordType) else { return nil }
         let spec = HealthIngestBackfillRead.spec(for: kind.recordType)
         if read.cursor >= read.end {
-            saveHistoricalPage(recordType: kind.recordType, read: read, count: 0, step: .finishedWindow)
+            saveHistoricalPage(
+                recordType: kind.recordType,
+                read: read,
+                count: 0,
+                rows: 0,
+                limit: 1,
+                capped: false,
+                querySeconds: 0,
+                step: .finishedWindow
+            )
             noteBackfillPage(
                 recordType: kind.recordType,
                 read: read,
@@ -1064,21 +1142,26 @@ final class HealthIngestHealthKitReader {
             // window. No source, value, or duration is used to select samples.
             let kept = fetched.filter { $0.startDate >= read.cursor && $0.startDate < read.end }
                 .sorted { $0.startDate < $1.startDate }
-            let page = Array(kept.prefix(pageLimit))
+            let raw = Array(kept.prefix(pageLimit))
+            let seen = boundarySampleIDs(recordType: kind.recordType)
+            let fresh = raw.filter { !seen.contains($0.uuid.uuidString) }
             let records = autoreleasepool {
-                page.compactMap { Self.map($0, kind: kind) }
+                fresh.compactMap { Self.map($0, kind: kind) }
             }
             let step = HealthIngestHistoricalCursor.step(
                 cursor: read.cursor,
                 windowEnd: read.end,
-                starts: page.map(\.startDate),
-                limit: pageLimit
+                samples: raw.map { HealthIngestHistoricalCursor.Mark(start: $0.startDate, id: $0.uuid.uuidString) },
+                limit: pageLimit,
+                alreadySeen: Array(seen)
             )
+            let capped = raw.count >= pageLimit
+            let querySeconds = Double(queryMs) / 1000
             if !records.isEmpty, await !sink(records) {
                 noteBackfillPage(
                     recordType: kind.recordType,
                     read: read,
-                    rows: page.count,
+                    rows: fresh.count,
                     step: step,
                     outcome: .queueWrite,
                     queryMs: queryMs,
@@ -1086,11 +1169,20 @@ final class HealthIngestHealthKitReader {
                 )
                 return Self.queueWriteFailure()
             }
-            saveHistoricalPage(recordType: kind.recordType, read: read, count: page.count, step: step)
+            saveHistoricalPage(
+                recordType: kind.recordType,
+                read: read,
+                count: fresh.count,
+                rows: raw.count,
+                limit: pageLimit,
+                capped: capped,
+                querySeconds: querySeconds,
+                step: step
+            )
             noteBackfillPage(
                 recordType: kind.recordType,
                 read: read,
-                rows: page.count,
+                rows: fresh.count,
                 step: step,
                 outcome: .ok,
                 queryMs: queryMs,
@@ -1209,10 +1301,20 @@ final class HealthIngestHealthKitReader {
         return state.exactCursor
     }
 
+    private func boundarySampleIDs(recordType: String) -> Set<String> {
+        lock.lock()
+        defer { lock.unlock() }
+        return Set(states[recordType]?.boundarySampleIDs ?? [])
+    }
+
     private func saveHistoricalPage(
         recordType: String,
         read: HistoricalRead,
         count: Int,
+        rows: Int,
+        limit: Int,
+        capped: Bool,
+        querySeconds: TimeInterval,
         step: HealthIngestHistoricalCursor.Step
     ) {
         lock.lock()
@@ -1229,12 +1331,19 @@ final class HealthIngestHealthKitReader {
         switch step {
         case .finishedWindow:
             moved = max(read.cursor, read.end)
+            state.boundarySampleIDs = nil
             tiePageLimits[recordType] = nil
-        case .reread(let cursor), .advance(let cursor):
+        case .advance(let cursor):
             moved = cursor
+            state.boundarySampleIDs = nil
             tiePageLimits[recordType] = nil
-        case .largerPage(let limit):
+        case .reread(let cursor, let seen):
+            moved = cursor
+            state.boundarySampleIDs = seen
+            tiePageLimits[recordType] = nil
+        case .largerPage(let limit, let seen):
             moved = nil
+            state.boundarySampleIDs = seen
             tiePageLimits[recordType] = limit
         }
         if let cursor = moved {
@@ -1251,22 +1360,24 @@ final class HealthIngestHealthKitReader {
                 state.coveredUntil = max(state.coveredUntil ?? cursor, cursor)
             }
         }
-        // A saved page is a success even when the cursor only advanced inside the
-        // window. Waiting for `.finishedWindow` left a shrunk span in place whenever
-        // the next page still had rows.
         let spec = HealthIngestBackfillRead.spec(for: recordType)
-        let grown = HealthIngestBackfillChunk.succeeded(
-            current: HealthIngestBackfillChunk.clamped(state.chunkSeconds, defaultChunk: spec.chunk),
+        let currentChunk = HealthIngestBackfillChunk.clamped(state.chunkSeconds, defaultChunk: spec.chunk)
+        // `state.chunkSeconds` is still the span this page used. A bound that
+        // ended the query early is not evidence the data is sparse.
+        let queried = read.end.timeIntervalSince(read.cursor)
+        let clipped = queried + 0.001 < read.chunk
+        let grown = HealthIngestBackfillChunk.adjusted(
+            current: currentChunk,
             successes: state.consecutiveSuccesses ?? 0,
-            defaultChunk: spec.chunk
+            rows: rows,
+            limit: limit,
+            querySeconds: querySeconds,
+            capped: capped,
+            defaultChunk: spec.chunk,
+            clipped: clipped
         )
-        if grown.chunk >= spec.chunk {
-            state.chunkSeconds = nil
-            state.consecutiveSuccesses = nil
-        } else {
-            state.chunkSeconds = grown.chunk
-            state.consecutiveSuccesses = grown.successes
-        }
+        state.chunkSeconds = grown.chunk == spec.chunk ? nil : grown.chunk
+        state.consecutiveSuccesses = grown.successes == 0 ? nil : grown.successes
         states[recordType] = state
         persistLocked()
         resolveReadErrorsLocked(recordType: recordType, mode: .backfill)

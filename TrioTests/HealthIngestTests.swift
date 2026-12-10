@@ -2524,10 +2524,12 @@ import Testing
         let locked = try #require(disk.loadReadErrorLog().events.first)
         #expect(locked.kind == .databaseInaccessible)
         #expect(locked.chunkSpanSeconds == Int(HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk))
-        let lockedLines = HealthIngestReadErrorRowCopy.lines(event: locked, currentSpan: 6 * 3600)
-        #expect(lockedLines.code == "Code 6")
-        #expect(lockedLines.reason == "Couldn't read heart rate while the iPhone was locked")
-        #expect(lockedLines.recordedChunk == "6 h chunk")
+        let lockedGroup = try #require(HealthIngestReadErrorGroups.open([locked]) { _ in 6 * 3600.0 }.first)
+        #expect(lockedGroup.lane == .history)
+        #expect(lockedGroup.attempts.first?.code == "Locked (code 6)")
+        #expect(lockedGroup.subtitle.hasPrefix("Locked phone · "))
+        #expect(lockedGroup.attempts.first?.window == "6 h")
+        #expect(lockedGroup.currentWindow == "Current window 6 h")
         #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.completed == false)
         #expect(queries.sampleFormats.count == 1)
 
@@ -5203,12 +5205,14 @@ import Testing
         #expect(workoutResolved.resolvedAt == now)
         #expect(workoutResolved.chunkSpanSeconds == Int(workoutChunk))
         let current = reader.chunkSpans(preferences: selected)[HealthIngestType.heartRate]
-        let openLines = HealthIngestReadErrorRowCopy.lines(event: heartOpen[0], currentSpan: current)
-        #expect(openLines.recordedChunk == "6 h chunk")
-        #expect(openLines.currentChunk == "Current 90 min chunk")
-        let resolvedLines = HealthIngestReadErrorRowCopy.lines(event: workoutResolved, currentSpan: current)
-        #expect(resolvedLines.recordedChunk == "7 d chunk")
-        #expect(resolvedLines.currentChunk == nil)
+        let openGroup = try #require(HealthIngestReadErrorGroups.open(heartOpen) { _ in current }.first)
+        #expect(openGroup.failureCount == "2 failures")
+        #expect(openGroup.attempts.map(\.window) == ["3 h", "6 h"])
+        #expect(openGroup.currentWindow == "Current window 90 min")
+        let resolvedGroup = try #require(HealthIngestReadErrorGroups.resolved([workoutResolved]).first)
+        #expect(resolvedGroup.attempts.first?.window == "7 d")
+        #expect(resolvedGroup.currentWindow == nil)
+        #expect(resolvedGroup.subtitle.contains("resolved"))
         #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.consecutiveFailures == 2)
         #expect(disk.loadBackfillState()?.types[HealthIngestType.workout]?.consecutiveFailures == 0)
         let status = HealthIngestStatus(typeReadErrors: reader.readErrors(preferences: selected))
@@ -5415,7 +5419,239 @@ import Testing
         #expect(HealthIngestReadErrorCopy.currentChunkLabel(seconds: 3 * 3600) == "Current 3 h chunk")
     }
 
-    @Test func readErrorRowShowsTheStoredSpanAndLabelsALockedCode() {
+    @Test func readErrorsCoalesceByTypeAndLane() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = TimeZone(secondsFromGMT: -8 * 3600)!
+        calendar.locale = Locale(identifier: "en_US")
+        func at(_ month: Int, _ day: Int, _ hour: Int, _ minute: Int) -> Date {
+            calendar.date(from: DateComponents(year: 2026, month: month, day: day, hour: hour, minute: minute))!
+        }
+        let now = at(12, 10, 13, 40)
+        let today1229 = at(12, 10, 12, 29)
+        let today1300 = at(12, 10, 13, 0)
+        let today1100 = at(12, 10, 11, 0)
+        let june22 = at(6, 22, 9, 15)
+        let june23 = at(6, 23, 8, 0)
+        let december9 = at(12, 9, 16, 0)
+        func event(
+            type: String,
+            kind: HealthIngestReadErrorKind,
+            code: Int,
+            at: Date,
+            resolvedAt: Date? = nil,
+            start: Date,
+            end: Date? = nil,
+            span: Int? = nil,
+            mode: HealthIngestReadMode? = nil
+        ) -> HealthIngestReadErrorEvent {
+            HealthIngestReadErrorEvent(
+                id: UUID(),
+                recordType: type,
+                code: code,
+                kind: kind,
+                at: at,
+                resolvedAt: resolvedAt,
+                chunkStart: start,
+                chunkEnd: end,
+                timeoutSeconds: 30,
+                chunkSpanSeconds: span,
+                mode: mode
+            )
+        }
+        let heartBackfill = event(
+            type: HealthIngestType.heartRate,
+            kind: .timedOut,
+            code: 1001,
+            at: june22,
+            start: june22,
+            end: june22.addingTimeInterval(6 * 3600),
+            span: 6 * 3600,
+            mode: .backfill
+        )
+        let heartNilMode = event(
+            type: HealthIngestType.heartRate,
+            kind: .databaseInaccessible,
+            code: 6,
+            at: today1229,
+            start: today1229,
+            end: today1229.addingTimeInterval(45 * 60),
+            span: 45 * 60,
+            mode: nil
+        )
+        let heartLive = event(
+            type: HealthIngestType.heartRate,
+            kind: .timedOut,
+            code: 1001,
+            at: today1300,
+            start: today1300,
+            span: 6 * 3600,
+            mode: .incremental
+        )
+        let workout = event(
+            type: HealthIngestType.workout,
+            kind: .other,
+            code: 7,
+            at: june23,
+            start: june23,
+            end: june23.addingTimeInterval(30 * 60),
+            mode: .backfill
+        )
+        let glucoseOpenEnded = event(
+            type: HealthIngestType.hkGlucose,
+            kind: .timedOut,
+            code: 1001,
+            at: june22,
+            start: june22,
+            span: 6 * 3600,
+            mode: .backfill
+        )
+        let resolvedNewer = event(
+            type: HealthIngestType.heartRate,
+            kind: .timedOut,
+            code: 1001,
+            at: june22,
+            resolvedAt: today1100,
+            start: june22,
+            end: june22.addingTimeInterval(6 * 3600),
+            span: 6 * 3600,
+            mode: .backfill
+        )
+        let resolvedOlder = event(
+            type: HealthIngestType.heartRate,
+            kind: .databaseInaccessible,
+            code: 6,
+            at: june22,
+            resolvedAt: december9,
+            start: june22,
+            end: june22.addingTimeInterval(3 * 3600),
+            span: 6 * 3600,
+            mode: .backfill
+        )
+        let resolvedLive = event(
+            type: HealthIngestType.heartRate,
+            kind: .timedOut,
+            code: 1001,
+            at: june23,
+            resolvedAt: june23,
+            start: june23,
+            span: 6 * 3600,
+            mode: .incremental
+        )
+        let mixed = [heartBackfill, heartNilMode, heartLive, workout, glucoseOpenEnded, resolvedNewer, resolvedOlder, resolvedLive]
+        let open = HealthIngestReadErrorGroups.open(mixed, now: now, calendar: calendar) { type in
+            type == HealthIngestType.workout ? 24 * 3600.0 : 6 * 3600.0
+        }
+        #expect(open.map(\.recordType) == [
+            HealthIngestType.heartRate,
+            HealthIngestType.heartRate,
+            HealthIngestType.workout,
+            HealthIngestType.hkGlucose
+        ])
+        #expect(open.map(\.lane) == [.live, .history, .history, .history])
+
+        let live = open[0]
+        let todayClock = HealthIngestReadErrorCopy.lastStamp(today1300, now: now, calendar: calendar)
+        #expect(todayClock.contains("1:00"))
+        #expect(todayClock.contains("PM"))
+        #expect(todayClock.contains("Today") == false)
+        #expect(todayClock.contains("Dec") == false)
+        #expect(live.title == "Heart rate")
+        #expect(live.laneTitle == "Live")
+        #expect(live.failureCount == nil)
+        #expect(live.subtitle == "Timed out · last \(todayClock) · retrying")
+        #expect(live.currentWindow == nil)
+        #expect(live.attempts.count == 1)
+        #expect(live.attempts[0].window == nil)
+        #expect(live.attempts[0].code == "Timed out (code 1001)")
+        #expect(
+            live.attempts[0].reading
+                == "Live, from \(HealthIngestReadErrorCopy.when(today1300, now: now, calendar: calendar))"
+        )
+        #expect(live.attempts[0].reading.contains("chunk") == false)
+        #expect(live.subtitle.contains("chunk") == false)
+        #expect(live.subtitle.contains("code") == false)
+
+        let history = open[1]
+        let lockedClock = HealthIngestReadErrorCopy.lastStamp(today1229, now: now, calendar: calendar)
+        #expect(lockedClock.contains("12:29"))
+        #expect(lockedClock.contains("PM"))
+        #expect(history.title == "Heart rate")
+        #expect(history.failureCount == "2 failures")
+        #expect(history.lane == .history)
+        #expect(history.subtitle == "Locked phone · last \(lockedClock) · retrying")
+        #expect(history.currentWindow == "Current window 6 h")
+        #expect(history.attempts.map(\.code) == ["Locked (code 6)", "Timed out (code 1001)"])
+        #expect(history.attempts[0].window == "45 min")
+        #expect(history.attempts[0].reading.hasSuffix("(45 min)"))
+        #expect(history.attempts[0].failed.hasPrefix("Today at "))
+        #expect(history.attempts[1].window == "6 h")
+        #expect(history.attempts[1].reading.hasSuffix("(6 h)"))
+        #expect(history.attempts[1].reading.contains("–"))
+
+        #expect(open[2].title == "Workout")
+        #expect(open[2].failureCount == nil)
+        #expect(open[2].subtitle == "Couldn't read · last Jun 23 · retrying")
+        #expect(open[2].attempts[0].window == nil)
+        #expect(open[2].attempts[0].reading.hasSuffix("(30 min)"))
+        #expect(open[2].currentWindow == "Current window 1 d")
+        #expect(open[2].attempts[0].code == "Couldn't read (code 7)")
+
+        let openEnded = open[3]
+        #expect(openEnded.title == "Apple Health glucose")
+        #expect(openEnded.failureCount == nil)
+        #expect(HealthIngestReadErrorCopy.lastStamp(june22, now: now, calendar: calendar) == "Jun 22")
+        #expect(openEnded.subtitle == "Timed out · last Jun 22 · retrying")
+        #expect(openEnded.attempts[0].window == "6 h")
+        #expect(openEnded.attempts[0].reading.contains("–") == false)
+        #expect(openEnded.attempts[0].reading.contains("(") == false)
+        #expect(openEnded.currentWindow == "Current window 6 h")
+
+        let resolved = HealthIngestReadErrorGroups.resolved(mixed, now: now, calendar: calendar)
+        #expect(resolved.map(\.lane) == [.history, .live])
+        #expect(resolved.map(\.recordType) == [HealthIngestType.heartRate, HealthIngestType.heartRate])
+        #expect(resolved[0].failureCount == "2 failures")
+        #expect(resolved[0].currentWindow == nil)
+        #expect(resolved[0].laneTitle == "History")
+        let resolvedClock = HealthIngestReadErrorCopy.lastStamp(today1100, now: now, calendar: calendar)
+        #expect(resolvedClock.contains("11:00"))
+        #expect(resolvedClock.contains("AM"))
+        #expect(resolved[0].subtitle == "Timed out · resolved \(resolvedClock)")
+        #expect(resolved[0].subtitle.contains("retrying") == false)
+        #expect(resolved[0].attempts.map(\.code) == ["Timed out (code 1001)", "Locked (code 6)"])
+        #expect(resolved[0].attempts[0].window == "6 h")
+        #expect(resolved[1].failureCount == nil)
+        #expect(resolved[1].currentWindow == nil)
+        #expect(resolved[1].attempts[0].window == nil)
+        #expect(resolved[1].attempts[0].reading.hasPrefix("Live, from "))
+        #expect(resolved[1].subtitle == "Timed out · resolved Jun 23")
+
+        let tiedAt = at(12, 10, 12, 0)
+        let earlier = event(
+            type: HealthIngestType.heartRate,
+            kind: .other,
+            code: 1,
+            at: tiedAt,
+            start: tiedAt,
+            span: 3600,
+            mode: .backfill
+        )
+        let later = event(
+            type: HealthIngestType.heartRate,
+            kind: .other,
+            code: 2,
+            at: tiedAt,
+            start: tiedAt,
+            span: 7200,
+            mode: .backfill
+        )
+        let tied = HealthIngestReadErrorGroups.open([earlier, later], now: now, calendar: calendar)
+        #expect(tied.count == 1)
+        #expect(tied[0].failureCount == "2 failures")
+        #expect(tied[0].attempts.map(\.code) == ["Couldn't read (code 2)", "Couldn't read (code 1)"])
+        #expect(tied[0].attempts.map(\.window) == ["2 h", "1 h"])
+    }
+
+    @Test func readErrorRowShowsTheStoredSpanAndLabelsALockedCode() throws {
         let open = HealthIngestReadErrorEvent(
             id: UUID(),
             recordType: HealthIngestType.hkGlucose,
@@ -5428,13 +5664,16 @@ import Testing
             timeoutSeconds: 30,
             chunkSpanSeconds: 6 * 3600
         )
-        let openLines = HealthIngestReadErrorRowCopy.lines(event: open, currentSpan: 45 * 60)
-        #expect(openLines.title == "Apple Health glucose")
-        #expect(openLines.reason == "Couldn't read Apple Health glucose while the iPhone was locked")
-        #expect(openLines.code == "Code 6")
-        #expect(openLines.code.contains(",") == false)
-        #expect(openLines.recordedChunk == "6 h chunk")
-        #expect(openLines.currentChunk == "Current 45 min chunk")
+        let openGroup = try #require(HealthIngestReadErrorGroups.open([open]) { _ in 45 * 60.0 }.first)
+        let openAttempt = try #require(openGroup.attempts.first)
+        #expect(openGroup.title == "Apple Health glucose")
+        #expect(openGroup.failureCount == nil)
+        #expect(openGroup.subtitle.hasPrefix("Locked phone · "))
+        #expect(openAttempt.code == "Locked (code 6)")
+        #expect(openAttempt.code.contains(",") == false)
+        #expect(openAttempt.window == "6 h")
+        #expect(openAttempt.reading.hasSuffix("(30 min)"))
+        #expect(openGroup.currentWindow == "Current window 45 min")
 
         let resolved = HealthIngestReadErrorEvent(
             id: UUID(),
@@ -5448,18 +5687,23 @@ import Testing
             timeoutSeconds: 30,
             chunkSpanSeconds: 45 * 60
         )
-        let resolvedLines = HealthIngestReadErrorRowCopy.lines(event: resolved, currentSpan: 15 * 60)
-        #expect(resolvedLines.reason == "Timed out reading Apple Health carbs")
-        #expect(resolvedLines.code == "1001")
-        #expect(resolvedLines.code.contains(",") == false)
-        #expect(resolvedLines.recordedChunk == "45 min chunk")
-        #expect(resolvedLines.currentChunk == nil)
+        let resolvedGroup = try #require(HealthIngestReadErrorGroups.resolved([resolved]).first)
+        let resolvedAttempt = try #require(resolvedGroup.attempts.first)
+        #expect(resolvedGroup.subtitle.hasPrefix("Timed out · resolved "))
+        #expect(resolvedAttempt.code == "Timed out (code 1001)")
+        #expect(resolvedAttempt.code.contains(",") == false)
+        #expect(resolvedAttempt.window == "45 min")
+        #expect(resolvedAttempt.reading.contains("–") == false)
+        #expect(resolvedGroup.currentWindow == nil)
 
         #expect(HealthIngestReadErrorCopy.trailingCode(kind: .databaseInaccessible, code: 6) == "Code 6")
         #expect(HealthIngestReadErrorCopy.trailingCode(kind: .databaseInaccessible, code: 1001) == "Code 1001")
         #expect(HealthIngestReadErrorCopy.trailingCode(kind: .timedOut, code: 1001) == "1001")
         #expect(HealthIngestReadErrorCopy.trailingCode(kind: .other, code: 1001) == "1001")
         #expect(HealthIngestReadErrorCopy.codeText(1001) == "1001")
+        #expect(HealthIngestReadErrorCopy.detailCode(kind: .databaseInaccessible, code: 6) == "Locked (code 6)")
+        #expect(HealthIngestReadErrorCopy.detailCode(kind: .timedOut, code: 1001) == "Timed out (code 1001)")
+        #expect(HealthIngestReadErrorCopy.detailCode(kind: .other, code: 7) == "Couldn't read (code 7)")
     }
 
     @Test func readErrorLogKeepsARowThatPredatesChunkSpan() throws {
@@ -5470,11 +5714,15 @@ import Testing
         let event = try #require(decoded.events.first)
         #expect(event.chunkSpanSeconds == nil)
         #expect(event.kind == .databaseInaccessible)
-        let lines = HealthIngestReadErrorRowCopy.lines(event: event, currentSpan: 6 * 3600)
-        #expect(lines.reason == "Couldn't read Apple Health glucose while the iPhone was locked")
-        #expect(lines.code == "Code 6")
-        #expect(lines.recordedChunk == nil)
-        #expect(lines.currentChunk == "Current 6 h chunk")
+        let group = try #require(HealthIngestReadErrorGroups.open([event]) { _ in 6 * 3600.0 }.first)
+        let attempt = try #require(group.attempts.first)
+        #expect(group.lane == .history)
+        #expect(group.subtitle.hasPrefix("Locked phone · "))
+        #expect(attempt.code == "Locked (code 6)")
+        #expect(attempt.window == nil)
+        #expect(attempt.reading.contains("Live") == false)
+        #expect(attempt.reading.hasSuffix("(30 min)"))
+        #expect(group.currentWindow == "Current window 6 h")
     }
 
     @Test func readErrorStoresTheRequestedChunkNotTheShorterWindow() async throws {
@@ -5493,12 +5741,14 @@ import Testing
         let event = try #require(disk.loadReadErrorLog().events.first)
         #expect(event.chunkEnd == until)
         #expect(event.chunkSpanSeconds == 6 * 3600)
-        let lines = HealthIngestReadErrorRowCopy.lines(
-            event: event,
-            currentSpan: reader.chunkSpans(preferences: selected)[HealthIngestType.heartRate]
+        let lines = try #require(
+            HealthIngestReadErrorGroups.open([event]) { _ in
+                reader.chunkSpans(preferences: selected)[HealthIngestType.heartRate]
+            }.first
         )
-        #expect(lines.recordedChunk == "6 h chunk")
-        #expect(lines.currentChunk == "Current 3 h chunk")
+        #expect(lines.attempts.first?.window == "6 h")
+        #expect(lines.attempts.first?.reading.hasSuffix("(30 min)") == true)
+        #expect(lines.currentWindow == "Current window 3 h")
         let resolved = HealthIngestReadErrorEvent(
             id: event.id,
             recordType: event.recordType,
@@ -5511,9 +5761,10 @@ import Testing
             timeoutSeconds: event.timeoutSeconds,
             chunkSpanSeconds: event.chunkSpanSeconds
         )
-        let resolvedLines = HealthIngestReadErrorRowCopy.lines(event: resolved, currentSpan: 15 * 60)
-        #expect(resolvedLines.recordedChunk == "6 h chunk")
-        #expect(resolvedLines.currentChunk == nil)
+        let resolvedLines = try #require(HealthIngestReadErrorGroups.resolved([resolved]).first)
+        #expect(resolvedLines.attempts.first?.window == "6 h")
+        #expect(resolvedLines.attempts.first?.reading.hasSuffix("(30 min)") == true)
+        #expect(resolvedLines.currentWindow == nil)
     }
 
     @Test func oldBackfillStateKeepsTheDefaultChunk() async throws {
@@ -5579,11 +5830,11 @@ import Testing
         #expect(event.code == 7)
         #expect(event.resolvedAt == nil)
         #expect(event.chunkSpanSeconds == Int(HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk))
-        let openLines = HealthIngestReadErrorRowCopy.lines(event: event, currentSpan: 6 * 3600)
-        #expect(openLines.reason == "Couldn't read heart rate")
-        #expect(openLines.code == "7")
-        #expect(openLines.recordedChunk == "6 h chunk")
-        #expect(openLines.currentChunk == "Current 6 h chunk")
+        let openLines = try #require(HealthIngestReadErrorGroups.open([event]) { _ in 6 * 3600.0 }.first)
+        #expect(openLines.subtitle.hasPrefix("Couldn't read · "))
+        #expect(openLines.attempts.first?.code == "Couldn't read (code 7)")
+        #expect(openLines.attempts.first?.window == "6 h")
+        #expect(openLines.currentWindow == "Current window 6 h")
         reader.retryHealthKitReadsNow()
         let retried = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: { _ in })
         #expect(retried.isEmpty)

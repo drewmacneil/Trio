@@ -830,6 +830,10 @@ struct HealthIngestDiagnosticsScreen: View {
 
     var body: some View {
         let parts = queueParts
+        let openGroups = HealthIngestReadErrorGroups.open(status.openReadErrors) { recordType in
+            status.chunkSpan(for: recordType)
+        }
+        let resolvedGroups = HealthIngestReadErrorGroups.resolved(status.resolvedReadErrors)
         Form {
             Section {
                 if status.queueDepth == 0 {
@@ -902,16 +906,21 @@ struct HealthIngestDiagnosticsScreen: View {
 
             if !status.readErrorEvents.isEmpty {
                 Section {
-                    ForEach(status.openReadErrors) { event in
-                        HealthIngestReadErrorRow(
-                            event: event,
-                            currentChunk: status.chunkSpan(for: event.recordType)
-                        )
+                    ForEach(openGroups) { group in
+                        NavigationLink {
+                            HealthIngestReadErrorDetail(group: group)
+                        } label: {
+                            HealthIngestReadErrorGroupRow(group: group)
+                        }
                     }
-                    if !status.resolvedReadErrors.isEmpty {
+                    if !resolvedGroups.isEmpty {
                         DisclosureGroup {
-                            ForEach(status.resolvedReadErrors) { event in
-                                HealthIngestReadErrorRow(event: event, currentChunk: nil)
+                            ForEach(resolvedGroups) { group in
+                                NavigationLink {
+                                    HealthIngestReadErrorDetail(group: group)
+                                } label: {
+                                    HealthIngestReadErrorGroupRow(group: group)
+                                }
                             }
                         } label: {
                             Text(verbatim: "\(status.resolvedReadErrors.count) resolved")
@@ -1259,40 +1268,80 @@ extension View {
     }
 }
 
-struct HealthIngestReadErrorRow: View {
-    var event: HealthIngestReadErrorEvent
-    /// The type's span now. An open row shows it beside the span stored on the event.
-    var currentChunk: TimeInterval?
+struct HealthIngestReadErrorGroupRow: View {
+    var group: HealthIngestReadErrorGroupCopy
 
     var body: some View {
-        let lines = HealthIngestReadErrorRowCopy.lines(event: event, currentSpan: currentChunk)
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 2) {
             HStack(alignment: .firstTextBaseline) {
-                Text(lines.title)
-                Spacer()
-                Text(verbatim: lines.code)
-                    .monospacedDigit()
-                    .foregroundStyle(.secondary)
+                Text(group.title)
+                Spacer(minLength: 8)
+                if let count = group.failureCount {
+                    Text(verbatim: count)
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
+                }
             }
-            Text(lines.reason)
+            Text(verbatim: group.subtitle)
                 .font(.subheadline)
-            Text(HealthIngestReadErrorCopy.when(event.at))
-                .font(.footnote)
                 .foregroundStyle(.secondary)
-            Text(HealthIngestReadErrorCopy.range(start: event.chunkStart, end: event.chunkEnd))
-                .font(.footnote)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+private struct HealthIngestReadErrorLabeledRow: View {
+    var title: String
+    var value: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title)
+                .font(.subheadline)
                 .foregroundStyle(.secondary)
-            if let recorded = lines.recordedChunk {
-                Text(verbatim: recorded)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            Text(verbatim: value)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+struct HealthIngestReadErrorDetail: View {
+    var group: HealthIngestReadErrorGroupCopy
+
+    var body: some View {
+        Form {
+            if let current = group.currentWindow {
+                Section {
+                    HealthIngestReadErrorLabeledRow(title: "Window", value: current)
+                } header: {
+                    Text(group.laneTitle)
+                }
             }
-            if let current = lines.currentChunk {
-                Text(verbatim: current)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
+            if let first = group.attempts.first {
+                Section {
+                    attemptRows(first)
+                } header: {
+                    if group.currentWindow == nil {
+                        Text(group.laneTitle)
+                    }
+                }
+                ForEach(group.attempts.dropFirst()) { attempt in
+                    Section {
+                        attemptRows(attempt)
+                    }
+                }
             }
         }
+        .healthIngestPage(title: group.title)
+    }
+
+    @ViewBuilder private func attemptRows(_ attempt: HealthIngestReadErrorAttemptCopy) -> some View {
+        HealthIngestReadErrorLabeledRow(title: "Failed", value: attempt.failed)
+        HealthIngestReadErrorLabeledRow(title: "Reading", value: attempt.reading)
+        if let window = attempt.window {
+            HealthIngestReadErrorLabeledRow(title: "Window", value: window)
+        }
+        HealthIngestReadErrorLabeledRow(title: "Code", value: attempt.code)
     }
 }
 

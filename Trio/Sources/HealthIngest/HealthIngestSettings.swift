@@ -287,24 +287,128 @@ enum HealthIngestReadErrorCopy {
         }
     }
 
-    /// Compact span for a Diagnostics row: "6 h chunk", "45 min chunk".
-    static func chunkLabel(seconds: Int) -> String {
+    /// Hours, minutes, or days without a unit sentence: "6 h", "45 min", "7 d".
+    static func compactSpan(seconds: Int) -> String {
         let span = max(0, seconds)
         if span > 0, span % 86_400 == 0 {
-            return "\(span / 86_400) d chunk"
+            return "\(span / 86_400) d"
         }
         if span > 0, span % 3600 == 0 {
-            return "\(span / 3600) h chunk"
+            return "\(span / 3600) h"
         }
         if span > 0, span % 60 == 0 {
-            return "\(span / 60) min chunk"
+            return "\(span / 60) min"
         }
-        return "\(span) s chunk"
+        return "\(span) s"
+    }
+
+    /// Compact span for a Diagnostics row: "6 h chunk", "45 min chunk".
+    static func chunkLabel(seconds: Int) -> String {
+        "\(compactSpan(seconds: seconds)) chunk"
     }
 
     /// The type's span now, distinct from the span stored on the log row.
     static func currentChunkLabel(seconds: Int) -> String {
         "Current \(chunkLabel(seconds: seconds))"
+    }
+
+    /// The type's next history window. Live reads do not show a chunk.
+    static func currentWindowLabel(seconds: Int) -> String {
+        "Current window \(compactSpan(seconds: seconds))"
+    }
+
+    /// Short reason on a coalesced row. The type name is already the title.
+    static func shortReason(kind: HealthIngestReadErrorKind) -> String {
+        switch kind {
+        case .timedOut:
+            return "Timed out"
+        case .databaseInaccessible:
+            return "Locked phone"
+        case .other:
+            return "Couldn't read"
+        }
+    }
+
+    /// Detail code. The word keeps a bare "6" from reading as a count.
+    static func detailCode(kind: HealthIngestReadErrorKind, code: Int) -> String {
+        let raw = codeText(code)
+        switch kind {
+        case .databaseInaccessible:
+            return "Locked (code \(raw))"
+        case .timedOut:
+            return "Timed out (code \(raw))"
+        case .other:
+            return "Couldn't read (code \(raw))"
+        }
+    }
+
+    /// Trailing count on a coalesced row. One failure has no count to show.
+    static func failureCount(_ count: Int) -> String? {
+        guard count > 1 else { return nil }
+        return "\(count) failures"
+    }
+
+    /// Clock time when the failure is today, otherwise the month and day.
+    /// Today takes the clock time out of `when`, so the list does not repeat
+    /// "Today at". An older day drops the year and the time.
+    static func lastStamp(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        if calendar.isDate(date, inSameDayAs: now) {
+            let full = when(date, now: now, calendar: calendar)
+            let prefix = "Today at "
+            if full.hasPrefix(prefix) {
+                return String(full.dropFirst(prefix.count))
+            }
+            return full
+        }
+        let locale = calendar.locale ?? .autoupdatingCurrent
+        return date.formatted(
+            Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone)
+                .month(.abbreviated)
+                .day()
+        )
+    }
+
+    static func groupSubtitle(
+        kind: HealthIngestReadErrorKind,
+        at: Date,
+        resolved: Bool,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let reason = shortReason(kind: kind)
+        let stamp = lastStamp(at, now: now, calendar: calendar)
+        if resolved {
+            return "\(reason) · resolved \(stamp)"
+        }
+        return "\(reason) · last \(stamp) · retrying"
+    }
+
+    /// What the failed read was asking HealthKit for. A live read has no end
+    /// and no chunk; a history read shows the date range and how long it was.
+    static func reading(
+        _ event: HealthIngestReadErrorEvent,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        switch HealthIngestReadErrorLane.of(event.mode) {
+        case .live:
+            return "Live, from \(when(event.chunkStart, now: now, calendar: calendar))"
+        case .history:
+            let base = range(start: event.chunkStart, end: event.chunkEnd, now: now, calendar: calendar)
+            guard let end = event.chunkEnd else { return base }
+            let seconds = Int(end.timeIntervalSince(event.chunkStart).rounded())
+            guard seconds > 0 else { return base }
+            return "\(base) (\(compactSpan(seconds: seconds)))"
+        }
+    }
+
+    /// Chunk stored on a history read. Live reads leave this off; the chunk
+    /// size is not what failed.
+    static func recordedWindow(_ event: HealthIngestReadErrorEvent) -> String? {
+        guard HealthIngestReadErrorLane.of(event.mode) == .history, let seconds = event.chunkSpanSeconds else {
+            return nil
+        }
+        return compactSpan(seconds: seconds)
     }
 
     static func spanText(_ seconds: TimeInterval) -> String {
@@ -330,10 +434,25 @@ enum HealthIngestReadErrorCopy {
     }
 
     static func when(_ date: Date, now: Date = Date(), calendar: Calendar = .current) -> String {
+        let locale = calendar.locale ?? .autoupdatingCurrent
+        let time = Date.FormatStyle(
+            date: .omitted,
+            time: .shortened,
+            locale: locale,
+            calendar: calendar,
+            timeZone: calendar.timeZone
+        )
         if calendar.isDate(date, inSameDayAs: now) {
-            return "Today at \(date.formatted(date: .omitted, time: .shortened))"
+            return "Today at \(date.formatted(time))"
         }
-        return date.formatted(date: .abbreviated, time: .shortened)
+        let dated = Date.FormatStyle(
+            date: .abbreviated,
+            time: .shortened,
+            locale: locale,
+            calendar: calendar,
+            timeZone: calendar.timeZone
+        )
+        return date.formatted(dated)
     }
 
     static func range(start: Date, end: Date?, now: Date = Date(), calendar: Calendar = .current) -> String {
@@ -343,31 +462,148 @@ enum HealthIngestReadErrorCopy {
     }
 }
 
-/// The lines of one Diagnostics read-error row. The recorded span comes from
-/// `chunkSpanSeconds`. The current span is the type's span now, and only an
-/// open row shows it.
-struct HealthIngestReadErrorRowCopy: Equatable {
-    var title: String
-    var reason: String
-    var code: String
-    var recordedChunk: String?
-    var currentChunk: String?
+/// Live is an incremental read. History is a backfill. Rows written before
+/// modes were stored have no mode and are history.
+enum HealthIngestReadErrorLane: String, Equatable, Hashable {
+    case live
+    case history
 
-    static func lines(event: HealthIngestReadErrorEvent, currentSpan: TimeInterval?) -> Self {
-        let recorded = event.chunkSpanSeconds.map { HealthIngestReadErrorCopy.chunkLabel(seconds: $0) }
-        let current: String?
-        if event.resolvedAt == nil, let currentSpan {
-            current = HealthIngestReadErrorCopy.currentChunkLabel(seconds: Int(currentSpan.rounded()))
-        } else {
-            current = nil
+    static func of(_ mode: HealthIngestReadMode?) -> Self {
+        switch mode {
+        case .incremental:
+            return .live
+        case .backfill, nil:
+            return .history
         }
-        return Self(
-            title: HealthIngestType.displayName(event.recordType),
-            reason: HealthIngestReadErrorCopy.label(kind: event.kind, recordType: event.recordType),
-            code: HealthIngestReadErrorCopy.trailingCode(kind: event.kind, code: event.code),
-            recordedChunk: recorded,
-            currentChunk: current
-        )
+    }
+
+    var title: String {
+        switch self {
+        case .live: return "Live"
+        case .history: return "History"
+        }
+    }
+}
+
+struct HealthIngestReadErrorAttemptCopy: Equatable, Identifiable {
+    var id: UUID
+    var failed: String
+    var reading: String
+    /// Recorded chunk. Nil for a live read, and for a history row that predates the field.
+    var window: String?
+    var code: String
+}
+
+/// One Diagnostics row for every open or resolved failure of a type in one lane.
+struct HealthIngestReadErrorGroupCopy: Equatable, Identifiable {
+    var id: String
+    var recordType: String
+    var lane: HealthIngestReadErrorLane
+    var title: String
+    /// Nil when the group is a single failure.
+    var failureCount: String?
+    var subtitle: String
+    var laneTitle: String
+    /// Next history window. Only an open history group sets this.
+    var currentWindow: String?
+    /// Newest attempt first.
+    var attempts: [HealthIngestReadErrorAttemptCopy]
+}
+
+enum HealthIngestReadErrorGroups {
+    /// Open failures, one group per type and lane. `currentSpan` is the type's
+    /// next history window. It is shown only for an open history group.
+    static func open(
+        _ events: [HealthIngestReadErrorEvent],
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        currentSpan: (String) -> TimeInterval? = { _ in nil }
+    ) -> [HealthIngestReadErrorGroupCopy] {
+        grouped(events, resolved: false, now: now, calendar: calendar, currentSpan: currentSpan)
+    }
+
+    static func resolved(
+        _ events: [HealthIngestReadErrorEvent],
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [HealthIngestReadErrorGroupCopy] {
+        grouped(events, resolved: true, now: now, calendar: calendar, currentSpan: { _ in nil })
+    }
+
+    private static func grouped(
+        _ events: [HealthIngestReadErrorEvent],
+        resolved: Bool,
+        now: Date,
+        calendar: Calendar,
+        currentSpan: (String) -> TimeInterval?
+    ) -> [HealthIngestReadErrorGroupCopy] {
+        let rows = events.filter { resolved ? $0.resolvedAt != nil : $0.resolvedAt == nil }
+        var buckets: [String: [(Int, HealthIngestReadErrorEvent)]] = [:]
+        var lanes: [String: HealthIngestReadErrorLane] = [:]
+        var types: [String: String] = [:]
+        for (index, event) in rows.enumerated() {
+            let lane = HealthIngestReadErrorLane.of(event.mode)
+            let key = "\(event.recordType)|\(lane.rawValue)"
+            buckets[key, default: []].append((index, event))
+            lanes[key] = lane
+            types[key] = event.recordType
+        }
+        let built: [(Date, String, HealthIngestReadErrorGroupCopy)] = buckets.map { key, items in
+            let lane = lanes[key] ?? .history
+            let recordType = types[key] ?? ""
+            let ordered = items.sorted { lhs, rhs in
+                let left = moment(lhs.1, resolved: resolved)
+                let right = moment(rhs.1, resolved: resolved)
+                if left != right { return left > right }
+                return lhs.0 > rhs.0
+            }
+            let newest = ordered[0].1
+            let latest = moment(newest, resolved: resolved)
+            let current: String?
+            if !resolved, lane == .history, let span = currentSpan(recordType) {
+                current = HealthIngestReadErrorCopy.currentWindowLabel(seconds: Int(span.rounded()))
+            } else {
+                current = nil
+            }
+            let copy = HealthIngestReadErrorGroupCopy(
+                id: key,
+                recordType: recordType,
+                lane: lane,
+                title: HealthIngestType.displayName(recordType),
+                failureCount: HealthIngestReadErrorCopy.failureCount(ordered.count),
+                subtitle: HealthIngestReadErrorCopy.groupSubtitle(
+                    kind: newest.kind,
+                    at: latest,
+                    resolved: resolved,
+                    now: now,
+                    calendar: calendar
+                ),
+                laneTitle: lane.title,
+                currentWindow: current,
+                attempts: ordered.map { _, event in
+                    HealthIngestReadErrorAttemptCopy(
+                        id: event.id,
+                        failed: HealthIngestReadErrorCopy.when(event.at, now: now, calendar: calendar),
+                        reading: HealthIngestReadErrorCopy.reading(event, now: now, calendar: calendar),
+                        window: HealthIngestReadErrorCopy.recordedWindow(event),
+                        code: HealthIngestReadErrorCopy.detailCode(kind: event.kind, code: event.code)
+                    )
+                }
+            )
+            return (latest, key, copy)
+        }
+        return built.sorted { lhs, rhs in
+            if lhs.0 != rhs.0 { return lhs.0 > rhs.0 }
+            if lhs.2.title != rhs.2.title { return lhs.2.title < rhs.2.title }
+            return lhs.1 < rhs.1
+        }.map(\.2)
+    }
+
+    private static func moment(_ event: HealthIngestReadErrorEvent, resolved: Bool) -> Date {
+        if resolved {
+            return event.resolvedAt ?? event.at
+        }
+        return event.at
     }
 }
 

@@ -55,7 +55,7 @@ struct HealthIngestBackfillSpeedTests {
         })
         let grown = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
         #expect(grown.chunkSeconds == floor * 2)
-        #expect(grown.consecutiveSuccesses == 0)
+        #expect(grown.consecutiveSuccesses == nil)
         #expect(grown.exactCursor == Date(timeIntervalSinceReferenceDate: second.startDate.timeIntervalSinceReferenceDate.nextUp))
         let secondLog = try #require(reader.drainBackfillPageLogs().first)
         let secondPayload = try payloadObject(secondLog.payload)
@@ -73,7 +73,7 @@ struct HealthIngestBackfillSpeedTests {
         #expect(queries.predicates.last?.predicateFormat == expected.predicateFormat)
     }
 
-    @Test func rereadCountsAsASuccessTowardRegrowth() async throws {
+    @Test func cappedPageResumesAtTheLastSampleWithoutGrowing() async throws {
         let since = Date(timeIntervalSince1970: 1_700_000_000)
         let now = since.addingTimeInterval(2 * 24 * 3600)
         let floor = HealthIngestBackfillChunk.floor
@@ -94,10 +94,63 @@ struct HealthIngestBackfillSpeedTests {
         let state = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
         #expect(state.exactCursor == later.startDate)
         #expect(state.chunkSeconds == floor)
-        #expect(state.consecutiveSuccesses == 1)
+        #expect(state.consecutiveSuccesses == nil)
+        #expect(state.boundarySampleIDs == [later.uuid.uuidString])
         let payload = try payloadObject(try #require(reader.drainBackfillPageLogs().first).payload)
         #expect(payload[HealthIngestBackfillPageRecord.Field.step] as? String == HealthIngestBackfillPageRecord.Step.reread.rawValue)
         #expect(payload[HealthIngestBackfillPageRecord.Field.outcome] as? String == HealthIngestBackfillPageRecord.Outcome.ok.rawValue)
+    }
+
+    @Test func cappedPageKeepsASampleThatSharesTheLastTimestamp() async throws {
+        let since = Date(timeIntervalSince1970: 1_700_000_000)
+        let now = since.addingTimeInterval(3 * 24 * 3600)
+        let heart = try #require(HKQuantityType.quantityType(forIdentifier: .heartRate))
+        let early = try heartSample(at: since.addingTimeInterval(60))
+        let tieA = try heartSample(at: since.addingTimeInterval(120))
+        let tieB = try heartSample(at: since.addingTimeInterval(120))
+        let tieC = try heartSample(at: since.addingTimeInterval(120))
+        let later = try heartSample(at: since.addingTimeInterval(240))
+        let queries = WindowedSamples()
+        queries.samples[heart.identifier] = [early, tieA, tieB, tieC, later]
+        let disk = try makeDisk()
+        // Heart rate, resting heart rate, and HRV share a category. Seed only
+        // heart rate so the later pages are not spent on the other two.
+        disk.saveBackfillState(
+            HealthIngestBackfillStateFile(
+                version: HealthIngestBackfillStateMigration.currentVersion,
+                types: [HealthIngestType.heartRate: pending(cursor: since)]
+            )
+        )
+        disk.saveCursors([HealthIngestType.heartRate: since])
+        let reader = makeReader(disk: disk, queries: queries, now: now)
+        let selected = preferences([.heart])
+        var uploaded: [String] = []
+        _ = await reader.backfill(preferences: selected, pageLimit: 3, maxPages: 1, sink: { records in
+            uploaded.append(contentsOf: records.map(\.id))
+        })
+        let afterFirst = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
+        #expect(afterFirst.exactCursor == tieA.startDate)
+        #expect(afterFirst.boundarySampleIDs == [tieA.uuid.uuidString, tieB.uuid.uuidString].sorted())
+        let heartDefault = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
+        #expect(afterFirst.chunkSeconds == heartDefault / 2)
+        #expect(uploaded == [early.uuid.uuidString, tieA.uuid.uuidString, tieB.uuid.uuidString])
+
+        let resumed = makeReader(disk: disk, queries: queries, now: now)
+        _ = await resumed.backfill(preferences: selected, pageLimit: 3, maxPages: 1, sink: { records in
+            uploaded.append(contentsOf: records.map(\.id))
+        })
+        _ = await resumed.backfill(preferences: selected, pageLimit: 3, maxPages: 1, sink: { records in
+            uploaded.append(contentsOf: records.map(\.id))
+        })
+        #expect(uploaded == [
+            early.uuid.uuidString,
+            tieA.uuid.uuidString,
+            tieB.uuid.uuidString,
+            tieC.uuid.uuidString,
+            later.uuid.uuidString
+        ])
+        let resumedCursor = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.exactCursor)
+        #expect(resumedCursor > later.startDate)
     }
 
     @Test func suspendedTimeoutDoesNotShrinkTheChunk() async throws {
@@ -188,7 +241,7 @@ struct HealthIngestBackfillSpeedTests {
         #expect((payload[HealthIngestBackfillPageRecord.Field.rows] as? NSNumber)?.intValue == 1)
     }
 
-    @Test func backgroundPassReadsThreeOldestTypesOnceEach() async throws {
+    @Test func backgroundPassReadsOldestTypesOnceEachUpToTheCap() async throws {
         let since = Date(timeIntervalSince1970: 1_700_000_000)
         let now = since.addingTimeInterval(30 * 24 * 3600)
         let disk = try makeDisk()
@@ -218,16 +271,19 @@ struct HealthIngestBackfillSpeedTests {
             sink: { _ in }
         )
         #expect(failures.isEmpty)
-        #expect(queries.identifiers == [resting.identifier, hrv.identifier, heart.identifier])
-        #expect(!queries.identifiers.contains(energy.identifier))
+        #expect(queries.identifiers == [resting.identifier, hrv.identifier, heart.identifier, energy.identifier])
         #expect(Set(queries.identifiers).count == queries.identifiers.count)
         let logs = reader.drainBackfillPageLogs()
-        #expect(logs.count == 3)
+        #expect(logs.count == 4)
         let pages = try logs.map { try payloadObject($0.payload) }
-        #expect(pages.map { $0[HealthIngestBackfillPageRecord.Field.appState] as? String } == Array(repeating: HealthIngestBackfillPageRecord.AppState.background.rawValue, count: 3))
-        #expect(pages.compactMap { ($0[HealthIngestBackfillPageRecord.Field.pagesThisPass] as? NSNumber)?.intValue } == [1, 2, 3])
-        #expect(HealthIngestPassBudget.backgroundBackfillPages == 3)
+        #expect(pages.map { $0[HealthIngestBackfillPageRecord.Field.appState] as? String } == Array(repeating: HealthIngestBackfillPageRecord.AppState.background.rawValue, count: 4))
+        #expect(pages.compactMap { ($0[HealthIngestBackfillPageRecord.Field.pagesThisPass] as? NSNumber)?.intValue } == [1, 2, 3, 4])
+        #expect(HealthIngestPassBudget.backgroundBackfillPages == 5)
         #expect(HealthIngestPassBudget.backgroundPageRowCap == 250)
+        #expect(
+            HealthIngestPassBudget.backgroundBackfillPages * HealthIngestPassBudget.backgroundPageRowCap
+                <= HealthIngestBacklog.backgroundHighWater
+        )
         #expect(HealthIngestPassBudget.foregroundBackfillPages == 4)
     }
 
@@ -452,7 +508,11 @@ struct HealthIngestBackfillSpeedTests {
         )
     }
 
-    private func makeReader(disk: HealthIngestDisk, queries: ScriptedSamples, now: Date) -> HealthIngestHealthKitReader {
+    private func makeReader(
+        disk: HealthIngestDisk,
+        queries: HealthIngestHealthKitQuerying,
+        now: Date
+    ) -> HealthIngestHealthKitReader {
         let reader = HealthIngestHealthKitReader(store: HKHealthStore(), disk: disk, queries: queries)
         reader.protectedDataOverride = true
         reader.backfillStateNow = now
@@ -506,6 +566,52 @@ private extension HealthIngestHealthKitReader {
             await sink(records)
             return true
         })
+    }
+}
+
+private final class WindowedSamples: HealthIngestHealthKitQuerying, @unchecked Sendable {
+    var samples: [String: [HKSample]] = [:]
+
+    func historicalSamples(
+        type: HKSampleType,
+        predicate: NSPredicate,
+        limit: Int,
+        timeout _: TimeInterval
+    ) async throws -> [HKSample] {
+        let matched = (samples[type.identifier] ?? []).filter { sample in
+            guard let bounds = HealthIngestSampleWindowBounds.bounds(predicate) else { return false }
+            return sample.startDate >= bounds.start && sample.startDate < bounds.end
+        }.sorted { $0.startDate < $1.startDate }
+        return Array(matched.prefix(max(limit, 0)))
+    }
+
+    func anchoredPage(
+        type _: HKSampleType,
+        predicate _: NSPredicate?,
+        anchor _: HKQueryAnchor?,
+        limit _: Int,
+        timeout _: TimeInterval
+    ) async throws -> HealthIngestAnchoredPage {
+        HealthIngestAnchoredPage(samples: [], anchor: nil, deletedCount: 0)
+    }
+}
+
+private enum HealthIngestSampleWindowBounds {
+    static func bounds(_ predicate: NSPredicate) -> (start: Date, end: Date)? {
+        let pattern = #"CAST\(([0-9.]+), "NSDate"\)"#
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        let text = predicate.predicateFormat
+        let matches = regex.matches(in: text, range: NSRange(text.startIndex..., in: text))
+        guard matches.count >= 2,
+              let startRange = Range(matches[0].range(at: 1), in: text),
+              let endRange = Range(matches[1].range(at: 1), in: text),
+              let start = Double(text[startRange]),
+              let end = Double(text[endRange])
+        else { return nil }
+        return (
+            Date(timeIntervalSinceReferenceDate: start),
+            Date(timeIntervalSinceReferenceDate: end)
+        )
     }
 }
 

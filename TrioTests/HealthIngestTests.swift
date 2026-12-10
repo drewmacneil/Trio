@@ -4628,15 +4628,19 @@ import Testing
         let full = HealthIngestHistoricalCursor.step(
             cursor: cursor,
             windowEnd: end,
-            starts: [first, middle, last],
+            samples: [
+                .init(start: first, id: "first"),
+                .init(start: middle, id: "middle"),
+                .init(start: last, id: "last")
+            ],
             limit: 3
         )
-        #expect(full == .reread(last))
+        #expect(full == .reread(last, seen: ["last"]))
 
         let short = HealthIngestHistoricalCursor.step(
             cursor: cursor,
             windowEnd: end,
-            starts: [first],
+            samples: [.init(start: first, id: "only")],
             limit: 500
         )
         guard case .advance(let past) = short else {
@@ -4649,16 +4653,16 @@ import Testing
         let tied = HealthIngestHistoricalCursor.step(
             cursor: cursor,
             windowEnd: end,
-            starts: Array(repeating: first, count: 4),
+            samples: (0 ..< 4).map { .init(start: first, id: "tie-\($0)") },
             limit: 4
         )
-        #expect(tied == .largerPage(8))
+        #expect(tied == .largerPage(8, seen: (0 ..< 4).map { "tie-\($0)" }))
 
         let cap = HealthIngestHistoricalCursor.tiePageCap
         let stuck = HealthIngestHistoricalCursor.step(
             cursor: cursor,
             windowEnd: end,
-            starts: Array(repeating: first, count: cap),
+            samples: (0 ..< cap).map { .init(start: first, id: "cap-\($0)") },
             limit: cap
         )
         guard case .advance(let afterTie) = stuck else {
@@ -4668,8 +4672,37 @@ import Testing
         #expect(afterTie > first)
         #expect(afterTie < first.addingTimeInterval(1))
 
-        let empty = HealthIngestHistoricalCursor.step(cursor: cursor, windowEnd: end, starts: [], limit: 500)
+        let empty = HealthIngestHistoricalCursor.step(cursor: cursor, windowEnd: end, samples: [], limit: 500)
         #expect(empty == .finishedWindow)
+
+        let boundary = cursor.addingTimeInterval(40)
+        let cut = HealthIngestHistoricalCursor.step(
+            cursor: cursor,
+            windowEnd: end,
+            samples: [
+                .init(start: first, id: "early"),
+                .init(start: boundary, id: "tie-a"),
+                .init(start: boundary, id: "tie-b")
+            ],
+            limit: 3
+        )
+        #expect(cut == .reread(boundary, seen: ["tie-a", "tie-b"]))
+
+        let completeTie = HealthIngestHistoricalCursor.step(
+            cursor: cursor,
+            windowEnd: end,
+            samples: [
+                .init(start: boundary, id: "tie-a"),
+                .init(start: boundary, id: "tie-b")
+            ],
+            limit: 4
+        )
+        guard case .advance(let pastTie) = completeTie else {
+            Issue.record("A short page that includes a whole tie moves strictly past it")
+            return
+        }
+        #expect(pastTie > boundary)
+        #expect(pastTie < boundary.addingTimeInterval(0.001))
     }
 
     @Test func tiedInstantDoesNotReplayTheSamePageForever() async throws {
@@ -4740,7 +4773,8 @@ import Testing
         let parked = try #require(disk.loadCursors()[HealthIngestType.heartRate])
         #expect(parked == samples.last?.startDate)
         let fullChunk = HealthIngestBackfillRead.spec(for: HealthIngestType.heartRate).chunk
-        #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.chunkSeconds == nil)
+        #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.chunkSeconds == fullChunk / 2)
+        #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.boundarySampleIDs == [samples.last?.uuid.uuidString].compactMap { $0 })
 
         queries.timeoutsRemaining[heart.identifier] = 1
         var failed: [HealthIngestFailure] = []
@@ -4752,7 +4786,7 @@ import Testing
         }
         #expect(failed.map(\.kind) == [.read])
         #expect(disk.loadCursors()[HealthIngestType.heartRate] == parked)
-        #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.chunkSeconds == fullChunk / 2)
+        #expect(disk.loadBackfillState()?.types[HealthIngestType.heartRate]?.chunkSeconds == fullChunk / 4)
 
         reader.retryHealthKitReadsNow()
         for _ in 0 ..< 6 {
@@ -4762,7 +4796,7 @@ import Testing
         let retried = try #require(queries.predicates.last)
         let expected = HKQuery.predicateForSamples(
             withStart: parked,
-            end: parked.addingTimeInterval(fullChunk / 2),
+            end: parked.addingTimeInterval(fullChunk / 4),
             options: .strictStartDate
         )
         #expect(queries.identifiers.last == heart.identifier)
@@ -4785,20 +4819,123 @@ import Testing
         }
         #expect(chunk == HealthIngestBackfillChunk.floor)
         #expect(HealthIngestBackfillChunk.shrink(chunk) == HealthIngestBackfillChunk.floor)
-        let once = HealthIngestBackfillChunk.succeeded(
+        let once = HealthIngestBackfillChunk.adjusted(
             current: chunk,
             successes: 0,
+            rows: 0,
+            limit: 10,
+            querySeconds: 1,
+            capped: false,
             defaultChunk: heart
         )
         #expect(once == HealthIngestBackfillChunk.Grown(chunk: chunk, successes: 1))
-        let twice = HealthIngestBackfillChunk.succeeded(
+        let twice = HealthIngestBackfillChunk.adjusted(
             current: once.chunk,
             successes: once.successes,
+            rows: 0,
+            limit: 10,
+            querySeconds: 1,
+            capped: false,
             defaultChunk: heart
         )
         #expect(twice == HealthIngestBackfillChunk.Grown(chunk: chunk * 2, successes: 0))
-        let topped = HealthIngestBackfillChunk.succeeded(current: heart, successes: 5, defaultChunk: heart)
-        #expect(topped == HealthIngestBackfillChunk.Grown(chunk: heart, successes: 0))
+        let atDefault = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 0,
+            rows: 10,
+            limit: 250,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(atDefault == HealthIngestBackfillChunk.Grown(chunk: heart, successes: 1))
+        let pastDefault = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 10,
+            limit: 250,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(pastDefault == HealthIngestBackfillChunk.Grown(chunk: heart * 2, successes: 0))
+        #expect(pastDefault.chunk > heart)
+        let week = HealthIngestBackfillChunk.maxSpan
+        let topped = HealthIngestBackfillChunk.adjusted(
+            current: week,
+            successes: 5,
+            rows: 1,
+            limit: 250,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(topped == HealthIngestBackfillChunk.Grown(chunk: week, successes: 0))
+        let cappedPage = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 3,
+            rows: 250,
+            limit: 250,
+            querySeconds: 1,
+            capped: true,
+            defaultChunk: heart
+        )
+        #expect(cappedPage == HealthIngestBackfillChunk.Grown(chunk: heart / 2, successes: 0))
+        let slow = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 10,
+            limit: 250,
+            querySeconds: HealthIngestBackfillChunk.slowQuery,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(slow == HealthIngestBackfillChunk.Grown(chunk: heart / 2, successes: 0))
+        let glucose = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 134,
+            limit: 250,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(glucose == HealthIngestBackfillChunk.Grown(chunk: heart * 2, successes: 0))
+        let held = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 200,
+            limit: 250,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart
+        )
+        #expect(held == HealthIngestBackfillChunk.Grown(chunk: heart, successes: 0))
+        let resting = HealthIngestBackfillRead.spec(for: HealthIngestType.restingHR).chunk
+        #expect(HealthIngestBackfillChunk.ceiling(defaultChunk: heart) == week)
+        #expect(HealthIngestBackfillChunk.ceiling(defaultChunk: resting) == resting)
+        let shortWindow = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 1,
+            limit: 50,
+            querySeconds: 1,
+            capped: false,
+            defaultChunk: heart,
+            clipped: true
+        )
+        #expect(shortWindow == HealthIngestBackfillChunk.Grown(chunk: heart, successes: 1))
+        let shortAndCapped = HealthIngestBackfillChunk.adjusted(
+            current: heart,
+            successes: 1,
+            rows: 50,
+            limit: 50,
+            querySeconds: 1,
+            capped: true,
+            defaultChunk: heart,
+            clipped: true
+        )
+        #expect(shortAndCapped == HealthIngestBackfillChunk.Grown(chunk: heart / 2, successes: 0))
     }
 
     @Test func timeoutShrinksTheChunkForEveryTypeAndTheNextPageUsesIt() async throws {
@@ -4921,7 +5058,7 @@ import Testing
         _ = await reader.backfill(preferences: selected, pageLimit: 10, maxPages: 1, sink: { _ in })
         let grown = try #require(disk.loadBackfillState()?.types[HealthIngestType.heartRate])
         #expect(grown.chunkSeconds == HealthIngestBackfillChunk.floor * 2)
-        #expect(grown.consecutiveSuccesses == 0)
+        #expect(grown.consecutiveSuccesses == nil)
         #expect(grown.cursor == since.addingTimeInterval(HealthIngestBackfillChunk.floor * 2))
 
         let capDisk = try makeDisk()
@@ -4953,12 +5090,12 @@ import Testing
         let capped = try #require(capDisk.loadBackfillState()?.types[HealthIngestType.activeEnergy])
         let energyDefault = HealthIngestBackfillRead.spec(for: HealthIngestType.activeEnergy).chunk
         #expect(fourHours * 2 > energyDefault)
-        #expect(capped.chunkSeconds == nil)
+        #expect(capped.chunkSeconds == fourHours * 2)
         #expect(capped.cursor == since.addingTimeInterval(fourHours * 2))
         _ = await capReader.backfill(preferences: activity, pageLimit: 10, maxPages: 1, sink: { _ in })
         let cappedPage = HKQuery.predicateForSamples(
             withStart: since.addingTimeInterval(fourHours * 2),
-            end: since.addingTimeInterval(fourHours * 2 + energyDefault),
+            end: since.addingTimeInterval(fourHours * 4),
             options: .strictStartDate
         )
         #expect(capQueries.predicates.last?.predicateFormat == cappedPage.predicateFormat)
